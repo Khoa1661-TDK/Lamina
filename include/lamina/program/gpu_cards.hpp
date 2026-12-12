@@ -21,6 +21,16 @@ std::string size_text(uint64_t bytes);
 /// `seconds` as parse_seconds reads it back (55us, 1.5ms, 1s).
 std::string seconds_text(double seconds);
 
+/// The lists the family switch passes the engine paths, comma-separated, "" none: whole numbers (--stage-gpus' CUDA
+/// ordinals, --layer-split's layer counts) "0,1" -> {0, 1}.  False (and `err` says why) for another item.
+bool parse_number_list(std::string_view text, std::vector<int>& out, std::string& err);
+/// --stage-reserve-mib's: a card's reserve in MiB an item, "-" or nothing its default (nullopt).  False (and `err`
+/// says why) for another item.
+bool parse_mib_list(std::string_view text, std::vector<std::optional<uint64_t>>& out, std::string& err);
+/// The two for `flag`'s value: where it is not one, "lamina: <flag>: <why>" and core::Fatal{2}
+std::vector<int> number_list_flag(const std::string& flag, std::string_view value);
+std::vector<std::optional<uint64_t>> mib_list_flag(const std::string& flag, std::string_view value);
+
 /// One --gpu: a GPU the engine uses and the settings it gives itself; a setting it leaves out comes from the older
 /// flags (--expert-cache, --second-gpu-gib, ...), else from the default.  The first --gpu runs the model, the others
 /// are expert tiers, in their order.

@@ -5,6 +5,7 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/platform/env.hpp"
+#include "lamina/program/gpu_cards.hpp"
 #include "q36_engine.hpp"
 
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
@@ -1317,28 +1318,18 @@ struct Args {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = 0;
     float spec_min_p = 0.f;
-    int spec_lookup = 16;                       // --spec-lookup: prompt lookup's match (0: none)
-    std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first
-                                                // the main one) and their layer counts
-    std::vector<std::string> stage_reserve;     // --stage-reserve-mib: each GPU's reserve= in MiB ("-": by its use)
-    std::vector<LoraSpec> lora_specs;           // --lora / --lora-scaled, in their order
-    bool lora_no_apply = false;                 // --lora-init-without-apply: every adapter at scale 0 to start
+    int spec_lookup = 16;                                 // --spec-lookup: prompt lookup's match (0: none)
+    std::vector<int> stage_gpus, layer_split;             // the layer split: the GPUs (the first
+                                                          // the main one) and their layer counts
+    std::vector<std::optional<uint64_t>> stage_reserve;   // --stage-reserve-mib: each GPU's reserve= (none: by its use)
+    std::vector<LoraSpec> lora_specs;                     // --lora / --lora-scaled, in their order
+    bool lora_no_apply = false;   // --lora-init-without-apply: every adapter at scale 0 to start
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     CacheOpts cache_opts;
 };
 
 /// The command line into `o`, the adapters' headers read now: 0, else the exit code with the reason on stderr
 int parse_args(int argc, char** argv, Args& o) {
-    auto int_list = [](const std::string& v) {
-        std::vector<int> out;
-        for (size_t i = 0; i < v.size();) {
-            const size_t j = v.find(',', i);
-            out.push_back(std::atoi(v.substr(i, j == std::string::npos ? std::string::npos : j - i).c_str()));
-            if (j == std::string::npos) break;
-            i = j + 1;
-        }
-        return out;
-    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return lamina::program::flag_value(argc, argv, i); };
@@ -1401,19 +1392,13 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
-        else if (a == "--stage-gpus")
-            o.stage_gpus = int_list(next());   // CUDA ordinals: the family switch's --second-gpu
-        else if (a == "--layer-split")
-            o.layer_split = int_list(next());    // a layer count per GPU (default: fill the first)
-        else if (a == "--stage-reserve-mib") {   // the cards' reserve=, in --stage-gpus' order
-            o.stage_reserve.clear();
-            const std::string v = next();
-            for (size_t at = 0; at <= v.size();) {
-                const size_t j = std::min(v.find(',', at), v.size());
-                o.stage_reserve.push_back(v.substr(at, j - at));
-                at = j + 1;
-            }
-        } else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--stage-gpus")   // CUDA ordinals: the family switch's --second-gpu
+            o.stage_gpus = lamina::program::number_list_flag(a, next());
+        else if (a == "--layer-split")   // a layer count per GPU (default: fill the first)
+            o.layer_split = lamina::program::number_list_flag(a, next());
+        else if (a == "--stage-reserve-mib")   // the cards' reserve=, in --stage-gpus' order
+            o.stage_reserve = lamina::program::mib_list_flag(a, next());
+        else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
         else if (a == "--lora" || a == "--lora-scaled") {
             // llama.cpp's: --lora F[,F] at scale 1, --lora-scaled F:S[,F:S] (the scale after the last ':', so that a
             // drive's colon stays the path's)
@@ -1499,8 +1484,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         o.stage_gpus.push_back(cur);
     }
     for (size_t i = 0; i < o.stage_reserve.size() && i < o.stage_gpus.size(); ++i)
-        if (const std::string& r = o.stage_reserve[i]; !r.empty() && r != "-")
-            set_vram_reserve(o.stage_gpus[i], (size_t) std::max(0LL, std::atoll(r.c_str())) << 20);
+        if (o.stage_reserve[i]) set_vram_reserve(o.stage_gpus[i], (size_t) *o.stage_reserve[i]);
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
     if (o.stage_gpus.size() > 1) lamina::core::PeerLinks::get().check(o.stage_gpus);
     if (o.stage_gpus.size() > 1 && o.batch > 1) {

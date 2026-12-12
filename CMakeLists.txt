@@ -1101,7 +1101,7 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                              PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io
-                        lamina_spec CUDA::cudart_static)
+                        lamina_spec lamina_cards CUDA::cudart_static)
   add_executable(lamina-q36 src/qwen35/q36_main.cpp)
   target_link_libraries(lamina-q36 PRIVATE lamina_qwen35 CUDA::cudart_static)
   target_link_libraries(lamina_program PUBLIC lamina_qwen35)
@@ -1158,7 +1158,7 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(lamina_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                              PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(lamina_gemma4 PRIVATE lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq
-                        lamina_spec CUDA::cudart_static)
+                        lamina_spec lamina_cards CUDA::cudart_static)
   target_compile_options(lamina_gemma4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
   add_executable(lamina-gemma4 src/gemma4/gemma4_main.cpp)
   target_link_libraries(lamina-gemma4 PRIVATE lamina_gemma4 CUDA::cudart_static)

@@ -104,6 +104,23 @@ int main() {
     check(card_refused("0,reserve=700").find("unit") != std::string::npos, "a size without its unit");
     check(card_refused("0,sleep=55").find("unit") != std::string::npos, "a time without its unit");
     check(!card_refused("0,clocks=fast").empty() && !card_refused("0,vram-only=lots").empty(), "malformed values");
+    // the family switch's lists: whole numbers, and MiB with "-" (or nothing) for a card's default
+    {
+        std::vector<int> v;
+        std::string e;
+        check(lamina::program::parse_number_list("0,1", v, e) && v == std::vector<int>{0, 1}, "0,1");
+        check(lamina::program::parse_number_list(" 3 , 40 ", v, e) && v == std::vector<int>{3, 40}, "spaces");
+        check(lamina::program::parse_number_list("", v, e) && v.empty(), "an empty list");
+        for (const char* bad : {"1,x", "-1", "1,", "1.5", "1234567890"})
+            check(!lamina::program::parse_number_list(bad, v, e) && !e.empty(), std::string("numbers ") + bad);
+        std::vector<std::optional<uint64_t>> m;
+        check(lamina::program::parse_mib_list("700,-,", m, e) && m.size() == 3 && m[0] == (700ull << 20) && !m[1] &&
+                  !m[2],
+              "700,-,");
+        check(lamina::program::parse_mib_list("", m, e) && m.empty(), "no MiB");
+        for (const char* bad : {"7G", "-5", "1,a", "1234567890123"})
+            check(!lamina::program::parse_mib_list(bad, m, e) && !e.empty(), std::string("MiB ") + bad);
+    }
     if (fails == 0) std::printf("gpu_cards_test: all passed\n");
     return fails == 0 ? 0 : 1;
 }

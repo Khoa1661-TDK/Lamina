@@ -1,8 +1,10 @@
 // src/program/gpu_cards.cpp - --gpu's cards and the units of sizes and times (gpu_cards.hpp).
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/core/fatal.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +31,34 @@ bool all_digits(std::string_view s) {
     for (const char c : s)
         if (!std::isdigit((unsigned char) c)) return false;
     return true;
+}
+
+/// `text`'s comma-separated items, trimmed (none in "")
+std::vector<std::string_view> list_items(std::string_view text) {
+    std::vector<std::string_view> out;
+    if (trim(text).empty()) return out;
+    for (size_t at = 0;;) {
+        const size_t comma = std::min(text.find(',', at), text.size());
+        out.push_back(trim(text.substr(at, comma - at)));
+        if (comma == text.size()) return out;
+        at = comma + 1;
+    }
+}
+
+constexpr size_t kIntDigits = 9;    // the most a list's int item has: below 2^31
+constexpr size_t kMibDigits = 12;   // ... a MiB item: below 2^64 bytes
+
+bool list_refused(std::string_view text, std::string_view item, const char* what, std::string& err) {
+    err = "'" + std::string(item) + "' in '" + std::string(text) + "' is not " + what;
+    return false;
+}
+
+template <class T> T or_fatal(const std::string& flag, bool ok, const std::string& err, T&& v) {
+    if (!ok) {
+        std::fprintf(stderr, "lamina: %s: %s\n", flag.c_str(), err.c_str());
+        throw lamina::core::Fatal{2};
+    }
+    return std::move(v);
 }
 
 }   // namespace
@@ -119,6 +149,42 @@ std::string seconds_text(double seconds) {
     else if (seconds >= 1e-3) std::snprintf(buf, sizeof buf, "%gms", seconds * 1e3);
     else std::snprintf(buf, sizeof buf, "%gus", seconds * 1e6);
     return buf;
+}
+
+bool parse_number_list(std::string_view text, std::vector<int>& out, std::string& err) {
+    out.clear();
+    for (const std::string_view s : list_items(text)) {
+        if (!all_digits(s) || s.size() > kIntDigits) return list_refused(text, s, "a whole number", err);
+        out.push_back(std::atoi(std::string(s).c_str()));
+    }
+    return true;
+}
+
+bool parse_mib_list(std::string_view text, std::vector<std::optional<uint64_t>>& out, std::string& err) {
+    out.clear();
+    for (const std::string_view s : list_items(text)) {
+        if (s.empty() || s == "-") {
+            out.emplace_back();
+            continue;
+        }
+        if (!all_digits(s) || s.size() > kMibDigits) return list_refused(text, s, "MiB or '-'", err);
+        out.emplace_back(std::strtoull(std::string(s).c_str(), nullptr, 10) << 20);
+    }
+    return true;
+}
+
+std::vector<int> number_list_flag(const std::string& flag, std::string_view value) {
+    std::vector<int> v;
+    std::string err;
+    const bool ok = parse_number_list(value, v, err);
+    return or_fatal(flag, ok, err, std::move(v));
+}
+
+std::vector<std::optional<uint64_t>> mib_list_flag(const std::string& flag, std::string_view value) {
+    std::vector<std::optional<uint64_t>> v;
+    std::string err;
+    const bool ok = parse_mib_list(value, v, err);
+    return or_fatal(flag, ok, err, std::move(v));
 }
 
 const std::vector<std::string_view>& gpu_card_keys() {
