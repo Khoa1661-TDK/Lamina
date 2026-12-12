@@ -271,6 +271,7 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
         seq.insert(seq.end(), toks + done, toks + done + T);
         advance(T);
         done += T;
+        CK(cudaStreamSynchronize(st));   // (the chunk read: on_chunk's progress and the read's time count it)
         if (on_chunk && !on_chunk(done)) break;
     }
     map_on = false;   // (the decode's forwards are text)
