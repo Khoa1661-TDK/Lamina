@@ -6,6 +6,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/state_copy.hpp"
+#include "lamina/gemma4/pictures.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/units.hpp"
@@ -394,12 +395,7 @@ void Engine::reset() {
     seq.clear();
 }
 
-int Engine::chunk_rows(int T) const {
-    if (img == nullptr) return T;
-    for (const auto& pc : img->pictures)
-        if (pc.cell > pos && pc.cell < pos + T && pc.cell + pc.n > pos + T) return (int) (pc.cell - pos);
-    return T;
-}
+int Engine::chunk_rows(int T) const { return img == nullptr ? T : picture_chunk_rows(*img, pos, T); }
 
 void Engine::stage_pictures(int T) {
     each_card([&](int s) {   // (the first card's embedding takes the rows, every card's window layers the map)
@@ -415,15 +411,7 @@ void Engine::stage_pictures(int T) {
             CK(cudaMemcpyAsync(d_img, img->rows.data(), img->rows.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             img_held = true;
         }
-        for (int t = 0; t < T; ++t) {
-            const int64_t p = pos + t;
-            h_map[t] = img->row(p);
-            h_map[tmax + t] = (int32_t) p;
-            map_on = map_on || h_map[t] >= 0;
-        }
-        for (const auto& pc : img->pictures)
-            for (int64_t p = std::max(pc.cell, pos); p < std::min(pc.cell + pc.n, pos + T); ++p)
-                h_map[tmax + (p - pos)] = (int32_t) (pc.cell + pc.n - 1);
+        map_on = picture_rows(*img, pos, T, h_map, h_map + tmax);
         if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) 2 * tmax * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     });
 }
