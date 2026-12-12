@@ -1089,10 +1089,12 @@ void ModelReport::gemma4() {
         gemma4_context(fits, set, "its GPUs do not hold the model's context");
     }
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
-    const std::string per_step = EngineArgs(engine_args(probe)).value("--drafts-cell-step").value_or("3");
-    if (draft_file.empty() || per_step == "0")
-        say(draft_file.empty() ? "  drafts: none (no gemma4-assistant drafter, unsloth's mtp-*.gguf, beside the model)"
-                               : "  drafts: none (--drafts-cell-step 0)");
+    const std::string per_step =
+        EngineArgs(engine_args(probe)).value("--drafts-per-step").value_or(std::to_string(gemma4::kDraftsPerStep));
+    if (per_step == "0") say("  drafts: none (--drafts-per-step 0)");
+    else if (draft_file.empty())
+        say(std::string("  drafts: none (no ") + gemma4::kDraftArch +
+            " drafter, unsloth's mtp-*.gguf, beside the model)");
     else say("  drafts: up to " + per_step + " a window");
 }
 

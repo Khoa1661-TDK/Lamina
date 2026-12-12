@@ -315,8 +315,6 @@ struct Serve {
 // beside them (the 78K-token prompt: 12B 1,844 / 1,965 / 2,013 tok/s at 1,024 / 2,048 / 4,096 rows, 26B-A4B 3,129 /
 // 3,556 / 3,961; at 8,192 12B 1,949, 26B-A4B 4,061)
 constexpr int kPrefillRows = 1024, kPrefillMaxRows = 4096;
-constexpr int kDraftsPerStep = 3;   // --drafts-per-step's default with a drafter: the fastest on each size (12B, 26B,
-                                    // 31B: 182, 258, 87 tok/s against 161, 251, 79 at 2 drafts and 170, 230, 83 at 4)
 
 struct Args {
     std::string model, tokens, force, dump_full, emb_file, drafter, drafter_flag = lamina::kDrafterFlag;

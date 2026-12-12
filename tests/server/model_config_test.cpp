@@ -861,6 +861,46 @@ int main() {
         CHECK(lamina::resolve_drafter(a1, "gemma4-26b-a4b").empty() && args(a1).size() == 2);
     }
 
+    {   // lamina check on Gemma 4: the drafts line by --drafts-per-step, a drafter beside the model or none
+        const fs::path gd = dir / "gemma4-report";
+        fs::create_directories(gd, ec);
+        fixture::write(gd / "g.gguf",
+                       {fixture::str("general.architecture", "gemma4"), fixture::u32("gemma4.embedding_length", 2816)},
+                       {});
+        lamina::ModelFacts g4;
+        g4.path = (gd / "g.gguf").string();
+        g4.arch = "gemma4";
+        g4.name = "g";
+        g4.context = 262144;
+        g4.full_query_width = 8192;
+        g4.draft_from = 4;
+        for (int l = 0; l < 6; ++l) {   // a full layer after five window layers
+            g4.layer_bytes.push_back(1ull << 30);
+            g4.layer_cell_bytes.push_back(l == 5 ? 8192 : 0);
+            g4.layer_ring_bytes.push_back(l == 5 ? 0 : 1ull << 20);
+        }
+        g4.bytes = 7ull << 30;
+        g4.cell_bytes_fp16 = 8192;
+        g4.ring_bytes = 5ull << 20;
+        const std::vector<lamina::GpuInfo> one = {gpu(1, "RTX 3090", "GPU-a", 24576, 86, false)};
+        auto drafts = [&](json a) {
+            const json c{
+                {"model", g4.path}, {"gpu", json::array({"GPU-a"})}, {"args", std::move(a)}, {"vision", false}};
+            const std::string out = report_lines(c, one, g4, 100ull << 30);
+            const size_t at = out.find("  drafts:");
+            return at == std::string::npos ? out : out.substr(at, out.find('\n', at) - at);
+        };
+        CHECK(drafts(json::array()) ==
+              "  drafts: none (no gemma4-assistant drafter, unsloth's mtp-*.gguf, beside the model)");
+        fixture::write(gd / "mtp-g-Q4_0.gguf",
+                       {fixture::str("general.architecture", "gemma4-assistant"),
+                        fixture::u32("gemma4-assistant.embedding_length_out", 2816)},
+                       {});
+        CHECK(drafts(json::array()) == "  drafts: up to 3 a window");
+        CHECK(drafts({"--drafts-per-step", "2"}) == "  drafts: up to 2 a window");
+        CHECK(drafts({"--drafts-per-step", "0"}) == "  drafts: none (--drafts-per-step 0)");
+    }
+
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards
         lamina::ModelFacts ink;
         ink.path = (dir / "inkling" / "Inkling-test.gguf").string();

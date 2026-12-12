@@ -36,6 +36,8 @@ namespace lamina::gemma4 {
 
 inline constexpr const char* kArch = "gemma4";
 inline constexpr const char* kDraftArch = "gemma4-assistant";
+/// --drafts-per-step's default with a drafter: the fastest of 2, 3 and 4 on the 12B, 26B-A4B and 31B
+inline constexpr int kDraftsPerStep = 3;
 
 /// The per-layer facts both files have: a window layer or a full one, and their two head geometries
 struct Heads {
