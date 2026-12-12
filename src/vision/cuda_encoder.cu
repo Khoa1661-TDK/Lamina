@@ -1248,37 +1248,11 @@ private:
         dump("embed", x_, (size_t) N * E);
         if (ink) k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, pre_w_, pre_b_, x_, E, proj_.eps, false);
         const float* cs = nullptr;
-        if (ink) {
-            // ggml's rope cache over a half of a head: position p's angles p * s^i, s = base^(-2 / (d_head / 2)), the
-            // recurrence in float as ggml runs it; the positions 0 (the class token) to the grid's longer side
-            const int n_pos = std::max(pw, ph) + 1, n_freq = D / 4;
-            const float theta_scale = powf(proj_.rope_theta, -2.0f / (float) (D / 2));
-            std::vector<float> table((size_t) n_pos * kRopeFreqs * 2);
-            for (int p = 0; p < n_pos; ++p) {
-                float theta = (float) p;
-                for (int i = 0; i < n_freq; ++i) {
-                    table[((size_t) p * kRopeFreqs + i) * 2] = cosf(theta);
-                    table[((size_t) p * kRopeFreqs + i) * 2 + 1] = sinf(theta);
-                    theta *= theta_scale;
-                }
-            }
-            to_device(cs_, table.data(), table.size() * 4);
+        if (ink) {   // over a half of a head; the positions 0 (the class token) to the grid's longer side
+            rope_table(std::max(pw, ph) + 1, D / 4, D);
             cs = cs_;
-        } else if (qwen) {
-            // ggml's rope cache for the vision type: position p's angles p * s^i, s = base^(-2 / (d_head / 2)), the
-            // recurrence in float as ggml runs it
-            const int n_pos = std::max(pw, ph);
-            const float theta_scale = powf(10000.0f, -2.0f / (float) (D / 2));
-            std::vector<float> table((size_t) n_pos * kRopeFreqs * 2);
-            for (int p = 0; p < n_pos; ++p) {
-                float theta = (float) p;
-                for (int i = 0; i < kRopeFreqs; ++i) {
-                    table[((size_t) p * kRopeFreqs + i) * 2] = cosf(theta);
-                    table[((size_t) p * kRopeFreqs + i) * 2 + 1] = sinf(theta);
-                    theta *= theta_scale;
-                }
-            }
-            to_device(cs_, table.data(), table.size() * 4);
+        } else if (qwen) {   // the vision type's
+            rope_table(std::max(pw, ph), kRopeFreqs, D);
             cs = cs_;
         }
 
@@ -1329,7 +1303,6 @@ private:
         }
 
         const int proj = proj_.projection_dim;
-        int n_rows = 0;
         if (ink) {
             // the patches' rows (not the class token's) into h_, then the projector between the two buffers: each
             // group's four rows side by side through its first matrix into x_, the exact GELU, its second into h_
@@ -1348,19 +1321,12 @@ private:
                 const int64_t T = std::min<int64_t>(chunk_, cells - t0);
                 mul(mm1_, x_ + t0 * n_mid_, T, h_ + t0 * proj, proj);
             }
-            n_rows = cells;
-            out.n = n_rows;
-            out.nx = n_rows;   // read at text positions: one row of n
-            out.ny = 1;
-            out.n_embd = proj;
-            out.data.resize((size_t) n_rows * proj);
-            ck(cudaMemcpyAsync(out.data.data(), h_, out.data.size() * 4, cudaMemcpyDeviceToHost, st_),
-               "the rows' copy");
+            rows_out(out, cells, cells, 1, h_);   // read at text positions: one row of n
         } else if (qwen) {
             if (post_w_ != nullptr)
                 k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, post_w_, post_b_, x_, E, proj_.eps, false);
             // the rows into h_, free since the last block (alloc sizes it for them)
-            n_rows = N / 4;
+            const int n_rows = N / 4;
             for (int64_t t0 = 0; t0 < n_rows; t0 += chunk_) {
                 const int64_t T = std::min<int64_t>(chunk_, n_rows - t0);
                 mul(mm0_, x_ + t0 * 4 * E, T, c32_, n_mid_);
@@ -1368,13 +1334,7 @@ private:
                 mul(mm1_, c32_, T, h_ + t0 * proj, proj);
             }
             k_bias_act<<<grid1((int64_t) n_rows * proj), kThreads, 0, st_>>>(h_, mm1_b_, n_rows, proj, proj, 0);
-            out.n = n_rows;
-            out.nx = pw / 2;
-            out.ny = ph / 2;
-            out.n_embd = proj;
-            out.data.resize((size_t) n_rows * proj);
-            ck(cudaMemcpyAsync(out.data.data(), h_, out.data.size() * 4, cudaMemcpyDeviceToHost, st_),
-               "the rows' copy");
+            rows_out(out, n_rows, pw / 2, ph / 2, h_);
         } else {
             // the adapter between the two free buffers: the cells' rows [cells][n_mid] in x_, [cells][proj] in h_
             // (alloc sizes them for these)
@@ -1392,12 +1352,8 @@ private:
             }
             k_bias_act<<<grid1((int64_t) cells * proj), kThreads, 0, st_>>>(h_, mm1_b_, cells, proj, proj, 0);
             // the cells' rows, and the newline row after each row of cells
-            n_rows = (ow + 1) * oh;
-            out.n = n_rows;
-            out.nx = ow + 1;   // a row of cells and its newline, by the rows (the cells' M-RoPE grid)
-            out.ny = oh;
-            out.n_embd = proj;
-            out.data.resize((size_t) n_rows * proj);
+            // a row of cells and its newline, by the rows (the cells' M-RoPE grid)
+            rows_out(out, (ow + 1) * oh, ow + 1, oh, nullptr);
             for (int y = 0; y < oh; ++y) {
                 float* row = out.data.data() + (size_t) y * (ow + 1) * proj;
                 ck(cudaMemcpyAsync(row, h_ + (size_t) y * ow * proj, (size_t) ow * proj * 4, cudaMemcpyDeviceToHost,
@@ -1459,21 +1415,7 @@ private:
             project_gemma4(x_, h_, N, out);
             return;
         }
-        {   // ggml's rope cache over a half of a head (NEOX): position p's angles p * s^i, s = base^(-2 / (D / 2)),
-            // the recurrence in float as ggml runs it
-            const int n_pos = std::max(pw, ph), n_freq = D / 4;
-            const float theta_scale = powf(proj_.rope_theta, -2.0f / (float) (D / 2));
-            std::vector<float> table((size_t) n_pos * kRopeFreqs * 2);
-            for (int p = 0; p < n_pos; ++p) {
-                float theta = (float) p;
-                for (int i = 0; i < n_freq; ++i) {
-                    table[((size_t) p * kRopeFreqs + i) * 2] = cosf(theta);
-                    table[((size_t) p * kRopeFreqs + i) * 2 + 1] = sinf(theta);
-                    theta *= theta_scale;
-                }
-            }
-            to_device(cs_, table.data(), table.size() * 4);
-        }
+        rope_table(std::max(pw, ph), D / 4, D);   // over a half of a head (NEOX)
         const size_t qkv_shared = (size_t) H * 2 * D * sizeof(float);
         int il = -1;
         for (const Layer& l : layers_) {
@@ -1517,13 +1459,37 @@ private:
         const int E = proj_.n_embd, proj = proj_.projection_dim;
         for (int64_t t0 = 0; t0 < n; t0 += chunk_)
             mul(mm1_, src + t0 * E, std::min<int64_t>(chunk_, n - t0), dst + t0 * proj, proj);
-        out.n = n;
-        out.nx = n;
-        out.ny = 1;
-        out.n_embd = proj;
-        out.data.resize((size_t) n * proj);
-        ck(cudaMemcpyAsync(out.data.data(), dst, out.data.size() * 4, cudaMemcpyDeviceToHost, st_), "the rows' copy");
+        rows_out(out, n, n, 1, dst);
         ck(cudaStreamSynchronize(st_), "the encoder's kernels");
+    }
+
+    /// `out` as n rows of the projection's width on an nx x ny grid (Rows'), its rows copied from `src` on the stream
+    /// (null: by the caller)
+    void rows_out(Rows& out, int n, int nx, int ny, const float* src) {
+        out.n = n;
+        out.nx = nx;
+        out.ny = ny;
+        out.n_embd = proj_.projection_dim;
+        out.data.resize((size_t) n * out.n_embd);
+        if (src != nullptr)
+            ck(cudaMemcpyAsync(out.data.data(), src, out.data.size() * 4, cudaMemcpyDeviceToHost, st_),
+               "the rows' copy");
+    }
+
+    /// ggml's rope cache into cs_: position p's angles p * s^i for the first `n_freq` of kRopeFreqs pairs, s =
+    /// rope_theta^(-2 / (d_head / 2)), the recurrence in float as ggml runs it; positions 0 to n_pos - 1
+    void rope_table(int n_pos, int n_freq, int d_head) {
+        const float theta_scale = powf(proj_.rope_theta, -2.0f / (float) (d_head / 2));
+        std::vector<float> table((size_t) n_pos * kRopeFreqs * 2);
+        for (int p = 0; p < n_pos; ++p) {
+            float theta = (float) p;
+            for (int i = 0; i < n_freq; ++i) {
+                table[((size_t) p * kRopeFreqs + i) * 2] = cosf(theta);
+                table[((size_t) p * kRopeFreqs + i) * 2 + 1] = sinf(theta);
+                theta *= theta_scale;
+            }
+        }
+        to_device(cs_, table.data(), table.size() * 4);
     }
 
     /// LAMINA_VISION_DUMP=<folder>: a buffer's floats as <folder>/<name>.f32 (the ggml encoder writes the same stages)

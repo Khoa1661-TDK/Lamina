@@ -292,9 +292,9 @@ struct Graph {
                                                  cur->nb[1], ggml_row_size(cur->type, 2 * n_embd));
 
                 Qcur = ggml_rope_multi(ctx0, Qcur, positions, nullptr, d_head / 2, mrope_sections,
-                                       GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+                                       GGML_ROPE_TYPE_VISION, 32768, m.rope_theta, 1, 0, 1, 32, 1);
                 Kcur = ggml_rope_multi(ctx0, Kcur, positions, nullptr, d_head / 2, mrope_sections,
-                                       GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+                                       GGML_ROPE_TYPE_VISION, 32768, m.rope_theta, 1, 0, 1, 32, 1);
 
                 cur = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur);
             }
@@ -349,11 +349,12 @@ struct Graph {
     }
 
     // clip_graph::build_rope_2d without interleaved frequencies: a head's first half turned by pos_w, its second by
-    // pos_h, each half's pairs over the base rope_theta
-    ggml_tensor* build_rope_2d(ggml_tensor* cur) const {
+    // pos_h, each half's pairs over the base rope_theta; `mode` 0 a pair's two values side by side (Inkling 2's),
+    // GGML_ROPE_TYPE_NEOX (i, i + half / 2) (models/gemma4v.cpp's)
+    ggml_tensor* build_rope_2d(ggml_tensor* cur, int mode = 0) const {
         const int n_half = (int) (cur->ne[0] / 2);
-        cur = ggml_rope_ext(ctx0, cur, pos_w, nullptr, n_half, 0, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        cur = ggml_rope_ext(ctx0, cur, pos_h, nullptr, n_half, 0, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        cur = ggml_rope_ext(ctx0, cur, pos_w, nullptr, n_half, mode, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        cur = ggml_rope_ext(ctx0, cur, pos_h, nullptr, n_half, mode, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
         return ggml_rope_set_offset(cur, n_half);
     }
 
@@ -520,17 +521,6 @@ struct Graph {
         return ggml_add(ctx0, inp, ggml_get_rows(ctx0, tbl_y, pos_h));
     }
 
-    // models/gemma4v.cpp's 2-D rotary positions: a head's first half turned by the column, its second by the row,
-    // each half's pairs (i, i + half / 2) (NEOX)
-    ggml_tensor* gemma4_rope(ggml_tensor* cur) const {
-        const int n_half = (int) (cur->ne[0] / 2);
-        cur = ggml_rope_ext(ctx0, cur, pos_w, nullptr, n_half, GGML_ROPE_TYPE_NEOX, 0, m.rope_theta, 1.0f, 0.0f, 1.0f,
-                            0.0f, 0.0f);
-        cur = ggml_rope_ext(ctx0, cur, pos_h, nullptr, n_half, GGML_ROPE_TYPE_NEOX, 0, m.rope_theta, 1.0f, 0.0f, 1.0f,
-                            0.0f, 0.0f);
-        return ggml_rope_set_offset(cur, n_half);
-    }
-
     // models/gemma4v.cpp: the patches in [-1, 1], their positions from two tables, blocks of RMS norms (the heads'
     // and both outputs' too) with an attention unscaled and a gated FFN of GELU (tanh); the rows averaged over 3x3
     // patches, scaled, standardized, normed and projected to the text model's width
@@ -555,8 +545,8 @@ struct Graph {
             Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, n_patches, 1);
             Qcur = build_norm(Qcur, layer.q_norm, nullptr, true, eps);
             Kcur = build_norm(Kcur, layer.k_norm, nullptr, true, eps);
-            Qcur = gemma4_rope(Qcur);
-            Kcur = gemma4_rope(Kcur);
+            Qcur = build_rope_2d(Qcur, GGML_ROPE_TYPE_NEOX);
+            Kcur = build_rope_2d(Kcur, GGML_ROPE_TYPE_NEOX);
             Vcur = ggml_rms_norm(ctx0, Vcur, eps);
             cur = build_attn(layer.o_w, nullptr, Qcur, Kcur, Vcur);
             if (il == 0) tap(cur, "attn0");
@@ -872,21 +862,14 @@ private:
         if (m_.kind == Kind::qwen3vl) {
             const std::vector<int32_t> positions = qwen_positions(pw, ph, m_.n_merge);
             ggml_backend_tensor_set(g->positions, positions.data(), 0, ggml_nbytes(g->positions));
-        } else if (m_.gemma4()) {   // a patch's column and row
-            std::vector<int32_t> px, py;
+        } else if (m_.gemma4() || m_.kind == Kind::inkling2v) {
+            // a patch's column and row; Inkling 2's class token at 0, its patches from 1
+            const int first = m_.kind == Kind::inkling2v ? 1 : 0;
+            std::vector<int32_t> px(first, 0), py(first, 0);
             for (int y = 0; y < ph; ++y)
                 for (int x = 0; x < pw; ++x) {
-                    px.push_back(x);
-                    py.push_back(y);
-                }
-            ggml_backend_tensor_set(g->pos_w, px.data(), 0, ggml_nbytes(g->pos_w));
-            ggml_backend_tensor_set(g->pos_h, py.data(), 0, ggml_nbytes(g->pos_h));
-        } else if (m_.kind == Kind::inkling2v) {
-            std::vector<int32_t> px{0}, py{0};   // the class token at 0, the patches from 1
-            for (int y = 0; y < ph; ++y)
-                for (int x = 0; x < pw; ++x) {
-                    px.push_back(x + 1);
-                    py.push_back(y + 1);
+                    px.push_back(x + first);
+                    py.push_back(y + first);
                 }
             ggml_backend_tensor_set(g->pos_w, px.data(), 0, ggml_nbytes(g->pos_w));
             ggml_backend_tensor_set(g->pos_h, py.data(), 0, ggml_nbytes(g->pos_h));
