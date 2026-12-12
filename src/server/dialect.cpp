@@ -306,7 +306,7 @@ void Gemma4Translator::end_call(std::string& out, bool in_param) {
     out += kQwenCallClose;
     buf_.clear();
     stack_.clear();
-    nkey_ = nquote_ = nstr_ = false;
+    nkey_ = nquote_ = nkey_quoted_ = nstr_ = false;
     st_ = St::kText;
 }
 
@@ -381,6 +381,9 @@ void Gemma4Translator::tag(std::string_view t, std::string& out) {
         case St::kNested:
             if (t == kG4Quote && nkey_) {
                 nquote_ = !nquote_;
+                nkey_quoted_ = true;
+            } else if (nkey_ && nquote_) {
+                buf_ += t;   // a tag's text inside a quoted key
             } else if (t == kG4Quote) {
                 out += '"';
                 nstr_ = !nstr_;
@@ -425,7 +428,7 @@ void Gemma4Translator::nested(char c, std::string& out) {
     const auto close = [&] {
         out += c;
         stack_.pop_back();
-        nkey_ = false;
+        nkey_ = nkey_quoted_ = false;
         if (stack_.empty()) st_ = St::kAfterValue;
     };
     if (nstr_) {
@@ -435,17 +438,17 @@ void Gemma4Translator::nested(char c, std::string& out) {
     if (nkey_) {   // a dict's bare (or quoted) key, up to its colon
         if (nquote_) {
             buf_ += c;
-        } else if (buf_.empty() && is_space(c)) {
-        } else if (buf_.empty() && c == '}') {
+        } else if (is_space(c) && (buf_.empty() || nkey_quoted_)) {   // (around the key)
+        } else if (buf_.empty() && !nkey_quoted_ && c == '}') {
             close();
         } else if (c != ':') {
             buf_ += c;
         } else {
             out += '"';
-            for (const char k : strip(buf_)) json_char(k, out);
+            for (const char k : nkey_quoted_ ? buf_ : strip(buf_)) json_char(k, out);
             out += "\":";
             buf_.clear();
-            nkey_ = false;
+            nkey_ = nkey_quoted_ = false;
         }
         return;
     }

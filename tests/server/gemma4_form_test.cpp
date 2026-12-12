@@ -156,6 +156,14 @@ int main() {
             const json want = json::parse(R"({"opts": {"a:b": 1}})");
             CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather" && g.calls[0].second == want);
         }
+        {   // a quoted nested key's text as it is: its edge spaces and a tag's text inside it kept, the spaces around
+            // its quotes not
+            const Got g = run({"<|tool_call>", "call:get_weather{", "opts", ":{", " ", kQ, " a ", "<turn|>", "b ", kQ,
+                               " ", ":", "1", "}", "}", "<tool_call|>"},
+                              kOff, false, step);
+            const json want = json::parse(R"({"opts": {" a <turn|>b ": 1}})");
+            CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather" && g.calls[0].second == want);
+        }
         {   // the call language's tags inside a string, at the top level and nested, and an HTML-like text: their text
             const Got g = run({"<|tool_call>",
                                "call:get_weather{",

@@ -122,7 +122,8 @@ private:
     bool swallow_ = false;   // the channel opening is the reply's first: the parser reads reasoning already
     std::string buf_;        // a channel's name, a call's head, a key
     std::string stack_;      // the nested containers open, '{' or '['
-    bool nkey_ = false, nquote_ = false, nstr_ = false;   // a nested dict's key read (quoted), a nested string open
+    // a nested dict's key read (inside its quotes; quoted: its text as it is), a nested string open
+    bool nkey_ = false, nquote_ = false, nkey_quoted_ = false, nstr_ = false;
 };
 /// the server's Qwen-form text for a prompt (the close of thinking, a forced call's opening) in Gemma 4's form
 std::string qwen_to_gemma4(std::string_view s);
