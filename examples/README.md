@@ -29,6 +29,11 @@ which takes the model file, the GPU, the draft layer, the projector and the file
   model's drafter, a `dspark-*.gguf` or the checkpoint's `mtp.safetensors` beside the model (`"drafter": "<file>"`
   in `"args"` names another; `"drafts-per-step": 0`: without it). Pictures
   through the repository's `mmproj-F32.gguf` (a picture is up to 4,096 tokens, a token a 40 x 40 px patch).
+- `gemma4-qat.json`: Gemma 4, unsloth's QAT files (Q4_0 throughout; the preset of the 12B, the 26B-A4B and the 31B),
+  on the engine's gemma4 path: the whole model on the main GPU, the context what the VRAM left holds K and V for (in
+  FP16: 16 KiB a token on the 12B, 20 on the 26B-A4B, 80 on the 31B; on a 24 GB card the 12B and the 26B-A4B hold
+  their whole 262,144 tokens, the 31B ~55,000), `"max-context"` in `"args"` to set one. Drafts from the model's
+  drafter, the smallest `mtp-*.gguf` beside the model made for it, 3 a step (`"drafts-per-step": 0`: without it).
 
 `lamina write-config FILE -m MODEL.gguf` writes one with the PC's own files and GPUs. `run-<model>.bat.example`
 is a launcher for each: copied to `run-<model>.bat`, it starts the example, the model's files where its paths say

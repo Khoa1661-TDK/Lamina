@@ -1,0 +1,16 @@
+{
+  "model": "../Lamina-data/models/gemma-4-26B-A4B-it-qat/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+  "gpu": [
+    "RTX 3090"
+  ],
+  "args": {},
+  "cwd": "..",
+  "model_name": "gemma-4-26b-a4b",
+  "port": 8088,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64
+  },
+  "log": "./lamina-gemma4-qat.log"
+}

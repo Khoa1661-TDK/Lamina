@@ -192,6 +192,18 @@ int main() {
     CHECK(lamina::family_key("qwen4exp", 2048) == "qwen4");
     CHECK(lamina::family_key("qwen4exp", 2560) == "qwen4exp" && lamina::family_key("qwen4exp", 0) == "qwen4exp");
     CHECK(lamina::family_key("qwen35moe", 2048) == "qwen35moe" && lamina::family_key("llama", 2048) == "llama");
+    // Gemma 4's sizes by their width, each its own name, one preset, the files' sampling and drafter
+    CHECK(lamina::family_key("gemma4", 3840) == "gemma4-12b" &&
+          lamina::family_key("gemma4", 2816) == "gemma4-26b-a4b" &&
+          lamina::family_key("gemma4", 5376) == "gemma4-31b" && lamina::family_key("gemma4", 1024) == "gemma4");
+    CHECK(lamina::default_model_name(json::object(), "gemma4-26b-a4b") == "gemma-4-26b-a4b" &&
+          lamina::default_model_name(json::object(), "gemma4-31b") == "gemma-4-31b" &&
+          lamina::default_model_name(json::object(), "gemma4") == "gemma-4");
+    for (const char* key : {"gemma4-12b", "gemma4-26b-a4b", "gemma4-31b", "gemma4"}) {
+        CHECK(lamina::preset_name(key, "unsloth") == "gemma4-qat");
+        CHECK(lamina::model_card_sampling(key, false).dump() == R"({"temperature":1.0,"top_p":0.95,"top_k":64})");
+        CHECK(lamina::family_facts(key).drafts == lamina::DraftSource::kAssistant);
+    }
     // each family's served name and model card sampling (family.cpp)
     CHECK(lamina::default_model_name(json::object(), "qwen4exp") == "qwen3.8-flash-next");
     CHECK(lamina::default_model_name(json::object(), "qwen4") == "qwen4-35b-a3b");
@@ -819,6 +831,31 @@ int main() {
         std::ofstream(hidden / "config.json") << "{\"dfly_target_kv_layers\": [25]}";
         json h7 = {{"model", (hy2 / "h.gguf").string()}, {"args", {"--drafts-per-step", "4"}}};
         CHECK(lamina::resolve_drafter(h7, "hy_v4_flash").empty() && args(h7).size() == 2);
+
+        // Gemma 4's drafter: the smallest gemma4-assistant GGUF beside the model made for its width, found unless no
+        // drafts are asked for
+        const fs::path gd = dir / "gemma4";
+        fs::create_directories(gd, ec);
+        fixture::write(gd / "g.gguf",
+                       {fixture::str("general.architecture", "gemma4"), fixture::u32("gemma4.embedding_length", 2816)},
+                       {});
+        auto assistant = [&](const char* name, uint64_t width, uint64_t pad) {
+            fixture::write(gd / name,
+                           {fixture::str("general.architecture", "gemma4-assistant"),
+                            fixture::u32("gemma4-assistant.embedding_length_out", width),
+                            fixture::str("general.pad", std::string(pad, 'x'))},
+                           {});
+        };
+        assistant("mtp-g-Q8_0.gguf", 2816, 4096);
+        assistant("mtp-g-Q4_0.gguf", 2816, 1024);
+        assistant("mtp-other-Q4_0.gguf", 3840, 0);   // (another size's: smaller, not taken)
+        auto g4_cfg = [&](json a) { return json{{"model", (gd / "g.gguf").string()}, {"args", std::move(a)}}; };
+        json a0 = g4_cfg(json::array());
+        const std::string small = (gd / "mtp-g-Q4_0.gguf").lexically_normal().string();
+        CHECK(lamina::resolve_drafter(a0, "gemma4-26b-a4b") == "[lamina] drafter: " + small &&
+              (args(a0) == std::vector<std::string>{"--drafter", small}));
+        json a1 = g4_cfg({"--drafts-per-step", "0"});
+        CHECK(lamina::resolve_drafter(a1, "gemma4-26b-a4b").empty() && args(a1).size() == 2);
     }
 
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards

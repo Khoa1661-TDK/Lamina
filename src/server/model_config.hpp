@@ -43,8 +43,10 @@ struct ModelFacts {
     std::vector<uint64_t> layer_bytes;
     std::vector<int> layer_full;
     uint64_t cell_pair_bytes = 0;
-    /// Qwen3.6, Qwen3.8-27B: a cell's K and V in FP16, of every attention layer and the MTP block
+    /// Qwen3.6, Qwen3.8-27B: a cell's K and V in FP16, of every attention layer and the MTP block; Gemma 4: of its
+    /// full layers, and its window layers' K and V over their window (`ring_bytes`) and its query heads' width there
     uint64_t cell_bytes_fp16 = 0;
+    uint64_t ring_bytes = 0, full_query_width = 0;
     int loop_first = -1, loop_last = -1;
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
 };
@@ -55,7 +57,7 @@ ModelFacts read_model(const std::string& path, bool table_apart = false);
 /// The preset a model's config is built from (examples/<name>.json, built in), by the header's family (family_key) and
 /// quantizer: ISTA-DASLab's Qwen3.8-Flash-Next files take iq3_s, the family's others ud-q4_k_xl, Qwen4-35B-A3B's
 /// qwen4-35b-a3b-ud-q4_k_xl, Qwen3.6-35B-A3B's qwen36-ud-q4_k_xl, Qwen3.8-27B's qwen38-27b-ud-q6_k_m, Hy4-flash's
-/// hy4-flash-q4_k_m, Inkling 2's inkling2-mini-ud-iq4_xs; "" for another architecture.
+/// hy4-flash-q4_k_m, Inkling 2's inkling2-mini-ud-iq4_xs, Gemma 4's gemma4-qat; "" for another architecture.
 std::string preset_name(const std::string& family, const std::string& quantized_by);
 /// that preset's config; std::runtime_error when the build holds no such file
 json preset(const std::string& name);

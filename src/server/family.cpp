@@ -4,15 +4,54 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/sampler.hpp"
 
+#include <iterator>
+#include <vector>
+
 namespace lamina {
 
+namespace {
+
+/// Gemma 4's sizes by their width: a key's suffix and the name served
+struct Gemma4Size {
+    int64_t n_embd;
+    const char* key;
+    const char* served_name;
+};
+constexpr Gemma4Size kGemma4Sizes[] = {{3840, "gemma4-12b", "gemma-4-12b"},
+                                       {2816, "gemma4-26b-a4b", "gemma-4-26b-a4b"},
+                                       {5376, "gemma4-31b", "gemma-4-31b"}};
+
+/// the model card's sampling (the files' general.sampling), the preset and the drafter of every size
+FamilyFacts gemma4_facts(const char* served_name) {
+    static const json card = {{"temperature", 1.0}, {"top_p", 0.95}, {"top_k", 64}};
+    return {.served_name = served_name,
+            .preset = "gemma4-qat",
+            .sampling_thinking = card,
+            .sampling_plain = card,
+            .lends_main_only = "Gemma 4's engine lends on its own GPU alone",
+            .drafts = DraftSource::kAssistant,
+            .expert_tiers = false};
+}
+
+}   // namespace
+
 std::string family_key(const std::string& arch, int64_t n_embd) {
-    const bool qwen4 =
-        model_family_from_arch(arch) == ModelFamily::Qwen4Exp && core::shape_of_width(n_embd) == core::kShapeQwen4A3B;
-    return qwen4 ? kQwen4Family : arch;
+    const ModelFamily family = model_family_from_arch(arch);
+    if (family == ModelFamily::Qwen4Exp && core::shape_of_width(n_embd) == core::kShapeQwen4A3B) return kQwen4Family;
+    if (family == ModelFamily::Gemma4)
+        for (const Gemma4Size& s : kGemma4Sizes)
+            if (s.n_embd == n_embd) return s.key;
+    return arch;
 }
 
 const FamilyFacts& family_facts(const std::string& key) {
+    static const std::vector<FamilyFacts> gemma4_sizes = [] {
+        std::vector<FamilyFacts> v;
+        for (const Gemma4Size& s : kGemma4Sizes) v.push_back(gemma4_facts(s.served_name));
+        return v;
+    }();
+    for (size_t i = 0; i < std::size(kGemma4Sizes); ++i)
+        if (key == kGemma4Sizes[i].key) return gemma4_sizes[i];
     // Qwen4-35B-A3B: Flash-Next's engine path, the file's MTP block drafting; its sampling the file's
     // general.sampling (its only set: the model card's thinking mode)
     static const json qwen4_card = {{"temperature", 1.0}, {"top_p", 0.95}, {"top_k", 20}};
@@ -70,6 +109,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                       .lends_main_only = "Inkling 2's engine lends on its own GPU alone",
                                       .drafts = DraftSource::kDSpark,
                                       .expert_tiers = false};
+    static const FamilyFacts gemma4 = gemma4_facts("gemma-4");
     static const FamilyFacts unknown{.served_name = "qwen3.8-flash-next",
                                      .preset = "",
                                      .sampling_thinking = none,
@@ -83,6 +123,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
         case ModelFamily::Qwen35: return qwen38;
         case ModelFamily::HyV4Flash: return hy4;
         case ModelFamily::Inkling2: return inkling2;
+        case ModelFamily::Gemma4: return gemma4;
         case ModelFamily::Unknown: break;
     }
     return unknown;

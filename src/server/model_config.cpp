@@ -12,6 +12,7 @@
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/embedded.hpp"
+#include "lamina/gemma4/geometry.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/platform/memory.hpp"
@@ -192,6 +193,15 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
                 }
             }
         }
+        if (gemma4::Geometry g; s == m.path && model_family_from_arch(m.arch) == ModelFamily::Gemma4 &&
+                                gemma4::read_geometry(f, g).empty()) {
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const uint64_t pair = 2 * (uint64_t) g.kv_width(l) * sizeof(uint16_t);
+                if (g.full(l)) m.cell_bytes_fp16 += pair;
+                else m.ring_bytes += pair * (uint64_t) g.n_swa;
+            }
+            m.full_query_width = (uint64_t) g.q_width(g.last_full());
+        }
         if (s == m.path && model_family_from_arch(m.arch) == ModelFamily::Inkling2) {
             inkling2::Geometry g;
             if (inkling2::read_geometry(f, g).empty()) ink = g;
@@ -311,8 +321,8 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
     if (mc.preset.empty())
         throw ConfigError(
             m.path + ": not a model Lamina runs: its architecture is " + (m.arch.empty() ? "not named" : m.arch) +
-            ", and Lamina runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B, Hy4-flash "
-            "and Inkling 2 Mini");
+            ", and Lamina runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B, Hy4-flash, "
+            "Inkling 2 Mini and Gemma 4");
     if (!m.unsupported.empty()) throw ConfigError(m.path + ": " + m.unsupported);
     json p;
     try {
@@ -557,6 +567,12 @@ constexpr double kQwenDefaultCtx = 32768.0;
 constexpr double kMoveBelowShare = 0.8;     // the start moves the looped layers where the first card would keep
                                             // under this share of the experts
 constexpr double kEncoderSlackMiB = 64.0;   // beside the image encoder's projector on its card
+// Gemma 4: what its engine keeps on its card beside the weights, the drafter, the cells and their partial sums: a
+// prompt chunk's buffers and the CUDA context (its start held the 31B with the Q4_0 drafter at 55,552 cells on a
+// 24 GiB card at the 700 MiB reserve: 1.82 GiB beside them); the decode attention's partial sums, a float each of a
+// verify window's 8 rows' query values, and two, a 256-cell chunk
+constexpr double kGemma4BesideGiB = 1.9;
+constexpr double kGemma4PartsPerCell = 8.0 / 256.0;
 
 /// "1,048,576"
 std::string with_commas(int64_t n) {
@@ -576,6 +592,7 @@ public:
         where();
         if (family == ModelFamily::Qwen4Exp) flash();
         else if (family == ModelFamily::Inkling2) inkling();
+        else if (family == ModelFamily::Gemma4) gemma4();
         else layered();
         pictures();
     }
@@ -584,6 +601,7 @@ private:
     void where();
     void flash();
     void inkling();
+    void gemma4();
     void ink_split();
     void ink_in_ram();
     void ink_whole();
@@ -961,6 +979,47 @@ void ModelReport::read_kept() {
         if (program::parse_gpu_card(card.c_str(), gc, e) && gc.reserve)
             kept.emplace_back(gc.name, (double) *gc.reserve);
     }
+}
+
+void ModelReport::gemma4() {
+    // Gemma 4: the whole model, its drafter and the context's cells on its one card; without --max-context the start
+    // takes what the card's room above its reserve holds, up to the trained context
+    const EngineArgs ea(engine_args(c));
+    json probe = c;   // the drafter as the start finds it
+    const std::string line = resolve_drafter(probe, m.arch);
+    const std::string draft_file = drafter_arg(engine_args(probe));
+    std::error_code ec;
+    const double draft_bytes = draft_file.empty() ? 0.0 : (double) fs::file_size(u8_path(draft_file), ec);
+    whole = (double) (m.context > 0 ? m.context : kQwenDefaultCtx);
+    const std::string set = ea.value("--max-context").value_or("");
+    if (main == nullptr) return;
+    double reserve = (double) (main->display || !main->display_known ? core::kReserveDesktop : core::kReserveHeadless);
+    read_kept();
+    for (const auto& [name, bytes] : kept)
+        if (name != "auto" && find_gpu(name, gpus) == main->index) reserve = bytes;
+    if (const auto mib = ea.value("--vram-reserve-mib")) reserve = (double) std::atoll(mib->c_str()) * kMiB;
+    const double cell = (double) m.cell_bytes_fp16 + (double) m.full_query_width * 4 * kGemma4PartsPerCell;
+    const double free_room = (double) main->memory_mib * kMiB - reserve - kGemma4BesideGiB * kGiB - (double) m.bytes -
+                             draft_bytes - (double) m.ring_bytes;
+    const double fits = cell > 0 ? std::max(0.0, std::floor(free_room / cell)) : 0.0;
+    say("  VRAM: " + no(*main) + " holds the model (" + gib((double) m.bytes) + ")" +
+        (draft_file.empty() ? "" : ", its drafter") + " and K and V for about " + kt(std::min(fits, whole)) +
+        " tokens (" + std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
+    if (fits < 1.0)
+        stops.push_back(no(*main) + " does not hold the model with free_room for its context: a larger GPU");
+    else if (!set.empty() && std::atof(set.c_str()) > fits)
+        stops.push_back("--max-context " + set + " is past the about " + kt(fits) + " tokens " + no(*main) +
+                        " holds K and V for");
+    else if (set.empty())
+        say(fits >= whole ? "  context: the model's whole context, " + with_commas((int64_t) whole) + " tokens, fits"
+                          : "  context: about " + kt(fits) + " of the model's " + with_commas((int64_t) whole) +
+                                " tokens fit (--max-context N sets fewer)");
+    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
+    const std::string per_step = EngineArgs(engine_args(probe)).value("--drafts-cell-step").value_or("3");
+    if (draft_file.empty() || per_step == "0")
+        say(draft_file.empty() ? "  drafts: none (no gemma4-assistant drafter, unsloth's mtp-*.gguf, beside the model)"
+                               : "  drafts: none (--drafts-cell-step 0)");
+    else say("  drafts: up to " + per_step + " a window");
 }
 
 void ModelReport::hy4_drafts() {

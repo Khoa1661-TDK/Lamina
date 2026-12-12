@@ -307,6 +307,39 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
     return {};
 }
 
+/// Gemma 4's drafter beside the model: the smallest gemma4-assistant GGUF in its folder made for the model's width
+/// (embedding_length_out: unsloth's mtp-*.gguf); empty where none is
+std::filesystem::path find_assistant(const std::filesystem::path& model_dir, const std::string& model) {
+    namespace fs = std::filesystem;
+    constexpr const char* kArch = "gemma4-assistant";
+    std::error_code ec;
+    int64_t width = -1;
+    try {
+        const GgufFile f(model);
+        if (const MetaValue* n = f.get("gemma4.embedding_length"); n != nullptr && n->is_int()) width = (int64_t) n->u;
+    } catch (const std::exception&) {
+        return {};
+    }
+    fs::path best;
+    std::uintmax_t best_size = 0;
+    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
+        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
+        const std::uintmax_t size = e.file_size(ec);
+        if ((!best.empty() && size >= best_size) || drafter_kind(u8_str(e.path())) != DrafterKind::Gemma4Assistant)
+            continue;
+        try {
+            const GgufFile d(u8_str(e.path()));
+            const MetaValue* out = d.get(std::string(kArch) + ".embedding_length_out");
+            if (out == nullptr || !out->is_int() || (int64_t) out->u != width) continue;
+        } catch (const std::exception&) {
+            continue;
+        }
+        best = e.path();
+        best_size = size;
+    }
+    return best;
+}
+
 /// Whether the model file `path` (any of its shards) has an MTP block of its own (`arch`.nextn_predict_layers:
 /// Qwen4-35B-A3B's), which the engine drafts with where no --drafter names a layer
 bool own_mtp_block(const std::string& path, const std::string& arch) {
@@ -383,14 +416,15 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
 
 std::string resolve_drafter(json& cfg, const std::string& arch) {
     const lamina::DraftSource source = lamina::family_facts(arch).drafts;
-    const bool dspark = source == lamina::DraftSource::kDSpark, dfly = source == lamina::DraftSource::kDFly2;
-    if ((!dspark && !dfly) || !jget(cfg, "args").is_array()) return "";
+    const bool dspark = source == lamina::DraftSource::kDSpark, dfly = source == lamina::DraftSource::kDFly2,
+               assistant = source == lamina::DraftSource::kAssistant;
+    if ((!dspark && !dfly && !assistant) || !jget(cfg, "args").is_array()) return "";
     namespace fs = std::filesystem;
     json& args = cfg["args"];
     std::error_code ec;
     const std::string per_step = EngineArgs(args_of(cfg)).value("--drafts-per-step").value_or("");
-    // drafts asked for: Inkling 2's 7 by default, Hy4-flash's none (its preset's 4)
-    const bool drafts = per_step.empty() ? dspark : per_step != "0";
+    // drafts asked for: Inkling 2's 7 and Gemma 4's 3 by default, Hy4-flash's none (its preset's 4)
+    const bool drafts = per_step.empty() ? !dfly : per_step != "0";
     if (const ptrdiff_t i = last_drafter(args); i >= 0) {
         const std::string flag = arg_str(args[i]), name = arg_str(args[i + 1]);
         if (fs::is_regular_file(fs::absolute(u8_path(here_path(cfg, name)), ec), ec)) return "";
@@ -403,7 +437,9 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
     }
     if (!drafts) return "";
     const fs::path model_dir = fs::absolute(u8_path(model_file(cfg)), ec).parent_path().lexically_normal();
-    const fs::path found = dspark ? find_dspark(model_dir) : find_dfly(model_dir);
+    const fs::path found = dspark ? find_dspark(model_dir)
+                           : dfly ? find_dfly(model_dir)
+                                  : find_assistant(model_dir, model_file(cfg));
     if (found.empty()) return "";
     args.push_back(lamina::kDrafterFlag);
     args.push_back(u8_str(found.lexically_normal()));
