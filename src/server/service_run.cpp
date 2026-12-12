@@ -39,8 +39,8 @@ int64_t answer_reserve(int64_t max_new) { return std::min(std::max(kAnswerReserv
 
 constexpr size_t kPromptEndTokens = 32;   // the prompt's last tokens a reply's start is read from (a forced call's
                                           // opening among them)
-/// the text of a prompt's last tokens
-std::string prompt_end(const Tokenizer& tok, const std::vector<int32_t>& ids) {
+/// the text of a prompt's last tokens (where Gemma 4's chat form reads a reply's start)
+std::string last_tokens_text(const Tokenizer& tok, const std::vector<int32_t>& ids) {
     const size_t n = std::min(ids.size(), kPromptEndTokens);
     return tok.decode(std::vector<int32_t>(ids.end() - (ptrdiff_t) n, ids.end()));
 }
@@ -700,7 +700,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
       force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
                                 svc.tok.form.compact_think())),
-      detok(svc.tok, prompt_end(svc.tok, p.ids), p.thinking), tr(trace), waiting(mono_s()),
+      detok(svc.tok, last_tokens_text(svc.tok, p.ids), p.thinking), tr(trace), waiting(mono_s()),
       par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
       request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with

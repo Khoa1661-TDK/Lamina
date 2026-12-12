@@ -300,7 +300,8 @@ struct Serve {
             if (line.empty()) continue;
             if (proto::has_fields(line, proto::kGen) || proto::has_fields(line, proto::kGenI)) request(line);
             else if (proto::has_fields(line, proto::kLend))
-                serve_print("ERR %sGemma 4's engine lends no VRAM\n", std::string(proto::kNoLoan).c_str());
+                serve_print("ERR %.*sGemma 4's engine lends no VRAM\n", (int) proto::kNoLoan.size(),
+                            proto::kNoLoan.data());
             else if (line == proto::kUnlend) serve_print("UNLENT\n");
             else if (line == proto::kQuit) in->quit();
             else
