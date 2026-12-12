@@ -6,6 +6,7 @@
 #pragma once
 
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/fatal.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,11 +31,6 @@
     } while (0)
 
 namespace lamina::core {
-
-/// The run's end on an error (LAMINA_CK's, a missing tensor's ...): its message is printed, run_owned returns `code`
-struct Fatal {
-    int code;
-};
 
 /// What a run allocates, freed when it ends: device, pinned and heap memory, streams, events and graphs, each recorded
 /// by the helpers below.  One run at a time per process.

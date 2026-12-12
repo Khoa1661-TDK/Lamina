@@ -1,4 +1,5 @@
 #include "lamina/program/serve_io.hpp"
+#include "lamina/core/fatal.hpp"
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
@@ -388,6 +389,35 @@ void ProgressLines::at(int64_t read) {
     if (read != of_ && std::chrono::duration<double, std::milli>(now - last_).count() <= kEveryMs) return;
     print_progress(read, of_, std::chrono::duration<double, std::milli>(now - t0_).count());
     last_ = now;
+}
+
+const char* flag_value(int argc, char** argv, int& i) {
+    if (i + 1 >= argc) {
+        std::fprintf(stderr, "lamina: %s needs a value\n", argv[i]);
+        throw core::Fatal{2};
+    }
+    return argv[++i];
+}
+
+bool GenModeArgs::parse(const std::string& a, const std::function<std::string()>& next) {
+    if (a == "--tokens") tokens = next();
+    else if (a == "--tokens-file") {
+        if (const std::string e = read_tokens_file(next(), tokens); !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            throw core::Fatal{2};
+        }
+    } else if (a == "--n") n_gen = std::atoi(next().c_str());
+    else if (a == "--force") force = next();
+    else if (a == "--dump-full-logits") dump_full = next();
+    else if (a == "--emb") emb = next();
+    else return false;
+    return true;
+}
+
+void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_ms, const std::string& tail) {
+    std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.2f tok/s)%s\n",
+                 prompt, pp_ms, (double) prompt / (pp_ms / 1000.0), generated, gen_ms,
+                 (double) generated / (gen_ms / 1000.0), tail.c_str());
 }
 
 std::string drafts_tail(long long kept, long long offered) {

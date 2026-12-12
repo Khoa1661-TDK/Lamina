@@ -1308,10 +1308,10 @@ int serve(Engine& E, const CacheOpts& cache) {
 /// The engine's run, or with `check_only` its command line's parse alone (no CUDA call, nothing loaded).
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
-    std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
+    std::string model, kv = "fp16";
+    lamina::program::GenModeArgs gen;
     std::string follow;   // --spec-follow: generate mode's drafts judged against these ids (a file's text)
-    int ctx = kCtxDefault, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0,
-        hybrid_rows = 128;
+    int ctx = kCtxDefault, chunk = 0, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     bool ctx_auto = false;   // --max-context auto: the trained context, or the longest the GPUs hold (plan_stages)
     double expert_vram = -1.0;
     bool warm = true;
@@ -1341,16 +1341,10 @@ int parse_args(int argc, char** argv, Args& o) {
     };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "lamina: %s needs a value\n", a.c_str());
-                throw Fatal{2};
-            }
-            return argv[++i];
-        };
+        auto next = [&]() -> std::string { return lamina::program::flag_value(argc, argv, i); };
         // lamina-engine's names where they mean the same thing (the family switch passes its command line on)
         if (a == "--model" || a == "--native") o.model = next();
-        else if (a == "--max-new") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--max-new") o.gen.n_gen = std::atoi(next().c_str());
         else if (a == "--no-token-graph") o.graph = false;
         else if (a == "--pool-workers") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--gpu") (void) next();   // applied by lamina-engine before the switch (CUDA/HIP_VISIBLE_DEVICES)
@@ -1365,23 +1359,13 @@ int parse_args(int argc, char** argv, Args& o) {
         } else if (a == "--chunk" || a == "--prefill") {
             const std::string v = next();
             o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
-        } else if (a == "--tokens") o.tokens = next();
-        else if (a == "--tokens-file") {
-            if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
-                std::fprintf(stderr, "lamina: %s\n", e.c_str());
-                return 2;
-            }
-        } else if (a == "--n") o.n_gen = std::atoi(next().c_str());
-        else if (a == "--force") o.force = next();
-        else if (a == "--spec-follow") {
+        } else if (o.gen.parse(a, next)) {
+        } else if (a == "--spec-follow") {
             if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty()) {
                 std::fprintf(stderr, "lamina: --spec-follow: %s\n", e.c_str());
                 return 2;
             }
-        } else if (a == "--emb")
-            o.emb_file = next();   // --tokens with pictures: a lamina-vision file (the ids carry <|image_pad|> runs)
-        else if (a == "--dump-full-logits") o.dump_full = next();
-        else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
+        } else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-warmup") o.warm = false;
@@ -1713,13 +1697,13 @@ int generate(Engine& E, const Model& m, Args& o) {
         }
         return 0;
     }
-    if (o.tokens.empty()) {
+    if (o.gen.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
     std::vector<int32_t> prompt, forced;   // (as a request's: the vocabulary's ids, the context)
     if (const std::string e =
-            lamina::program::gen_inputs(o.tokens, o.force, m.g.n_vocab, E.ctx - 8, prompt, forced, o.n_gen);
+            lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx - 8, prompt, forced, o.gen.n_gen);
         !e.empty()) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
@@ -1732,16 +1716,16 @@ int generate(Engine& E, const Model& m, Args& o) {
                      e.empty() ? "" : ": ", e.c_str());
         return 2;
     }
-    if (!follow.empty()) o.n_gen = std::min(o.n_gen, (int) follow.size());
+    if (!follow.empty()) o.gen.n_gen = std::min(o.gen.n_gen, (int) follow.size());
     std::vector<float> lg;
     std::vector<int32_t> gen;
-    if (!o.emb_file.empty()) {
+    if (!o.gen.emb.empty()) {
         if (!o.vision) {
             std::fprintf(stderr, "lamina: --emb needs --vision\n");
             return 2;
         }
         ImgReq ir;
-        const std::string ve = build_images(o.emb_file, prompt, m.g.n_embd, {}, m.chat, ir);
+        const std::string ve = build_images(o.gen.emb, prompt, m.g.n_embd, {}, m.chat, ir);
         if (!ve.empty()) {
             std::fprintf(stderr, "lamina: %s\n", ve.c_str());
             return 2;
@@ -1754,10 +1738,10 @@ int generate(Engine& E, const Model& m, Args& o) {
         void operator()(std::FILE* f) const { std::fclose(f); }
     };
     std::unique_ptr<std::FILE, FileClose> ff;   // --dump-full-logits' file, closed at every return
-    if (!o.dump_full.empty()) {
-        ff.reset(std::fopen(o.dump_full.c_str(), "wb"));
+    if (!o.gen.dump_full.empty()) {
+        ff.reset(std::fopen(o.gen.dump_full.c_str(), "wb"));
         if (!ff) {
-            std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", o.dump_full.c_str());
+            std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", o.gen.dump_full.c_str());
             return 2;
         }
     }
@@ -1772,10 +1756,10 @@ int generate(Engine& E, const Model& m, Args& o) {
         E.look_start(text);
         E.note_text(text);
         int nx = follow.empty() ? E.greedy() : follow[0];
-        while ((int) gen.size() < o.n_gen) {
+        while ((int) gen.size() < o.gen.n_gen) {
             gen.push_back(nx);
             text.push_back(nx);
-            if ((int) gen.size() >= o.n_gen) break;
+            if ((int) gen.size() >= o.gen.n_gen) break;
             // following: the window's rows take the text's tokens after x, as many drafts as it has tokens left
             const size_t k = gen.size();
             const int64_t left = follow.empty() ? INT64_MAX : (int64_t) (follow.size() - 1 - k);
@@ -1787,13 +1771,13 @@ int generate(Engine& E, const Model& m, Args& o) {
             offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
-            for (int i = 0; i < a && (int) gen.size() < o.n_gen; ++i) {
+            for (int i = 0; i < a && (int) gen.size() < o.gen.n_gen; ++i) {
                 gen.push_back(drafts[(size_t) i]);
                 text.push_back(drafts[(size_t) i]);
             }
             nx = picks[a];
         }
-        gen.resize((size_t) o.n_gen);
+        gen.resize((size_t) o.gen.n_gen);
         lamina::program::print_gen(gen);
         std::fprintf(stderr,
                      "lamina: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
@@ -1802,22 +1786,20 @@ int generate(Engine& E, const Model& m, Args& o) {
                      accepted, offered, offered ? 100.0 * accepted / offered : 0.0, (long long) E.looked);
         return 0;
     }
-    for (int i = 0; i < o.n_gen; ++i) {
+    for (int i = 0; i < o.gen.n_gen; ++i) {
         const int a = E.greedy();
         gen.push_back(a);
         if (ff) {
             E.host_logits(lg);
             std::fwrite(lg.data(), 4, lg.size(), ff.get());
         }
-        if (i + 1 == o.n_gen) break;
+        if (i + 1 == o.gen.n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
         E.process(&nx, 1, [](int64_t) {});
     }
     ff.reset();
     lamina::program::print_gen(gen);
-    std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
-                 prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
-                 gen.size() / (ms_since(t1) / 1000.0));
+    lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), ms_since(t1));
     return 0;
 }
 

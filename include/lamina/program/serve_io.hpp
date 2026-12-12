@@ -185,8 +185,23 @@ std::string gen_inputs(const std::string& tokens, const std::string& force, int6
 /// --tokens-file: the file's text in `text`, read as --tokens' list (a prompt past a command line's length): "" or the
 /// message (a file that cannot be read, or one holding a NUL byte, where the list would end unseen)
 std::string read_tokens_file(const std::string& path, std::string& text);
+/// A flag's value, the argument after argv[i] (`i` moved to it): where none follows, "lamina: <flag> needs a value"
+/// and core::Fatal{2}
+const char* flag_value(int argc, char** argv, int& i);
+/// Generate mode's flags, every engine path's: --tokens and --tokens-file (the last of the two is the prompt), --n,
+/// --force, --dump-full-logits, --emb (the pictures' rows, the image encoder's file)
+struct GenModeArgs {
+    std::string tokens, force, dump_full, emb;
+    int n_gen = 64;
+    /// `a` with its value from next(), where it is one of these: true (a --tokens-file that cannot be read: its
+    /// message and core::Fatal{2})
+    bool parse(const std::string& a, const std::function<std::string()>& next);
+};
 /// Generate mode's answer: "gen: <id> <id> ..." on the serve output (stdout)
 void print_gen(const std::vector<int32_t>& gen);
+/// Generate mode's numbers on stderr, the line scripts read: "lamina: prompt N tokens in X ms (R tok/s), G generated in
+/// Y ms (S tok/s)" and the path's own `tail`
+void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_ms, const std::string& tail = {});
 /// score='s answer, before the request's first `T`: "LP <id>:<log-probability> ..." of the ids in `row`, the logits
 /// right after the prompt (each logit less the log-sum-exp of the row's finite ones; -inf for an id outside it or a
 /// non-finite logit), or "LP" alone where the row could not be read (null): the request fails, the engine goes on
