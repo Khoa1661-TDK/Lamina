@@ -1039,13 +1039,16 @@ private:
             work_.push_back(p);
             return p;
         };
-        // the two streams' buffers: a row of the tower's width a patch, or a quarter of an adapter's row where that
-        // is wider (the 27B's rows of 5,120): the adapters leave their rows in them, a row a group of four patches
-        // (a patch's pixels where those are more: Inkling 2's 20 x 20 patches, Qwen's pair of a video's frames)
+        // the two streams' buffers: a row of the tower's width a patch, or an adapter's row over the patches it
+        // merges where that is wider (the 27B's rows of 5,120 a group of four; Gemma 4's encoder-free projector's a
+        // patch): the adapters leave their rows in them (a patch's pixels where those are more: Inkling 2's 20 x 20
+        // patches, Qwen's pair of a video's frames, Gemma 4's 48 x 48)
         const int64_t adapter = std::max<int64_t>(n_mid_, proj_.projection_dim);
+        const int64_t merged = (int64_t) proj_.n_merge * proj_.n_merge;
         const int64_t pixels =
             (int64_t) (proj_.kind == ProjectorKind::qwen3vl ? 2 : 1) * 3 * proj_.patch_size * proj_.patch_size;
-        const size_t stream = (size_t) n_max * (size_t) std::max<int64_t>({(int64_t) E, (adapter + 3) / 4, pixels}) * 4;
+        const size_t stream =
+            (size_t) n_max * (size_t) std::max<int64_t>({(int64_t) E, (adapter + merged - 1) / merged, pixels}) * 4;
         void* const x = work(stream);
         void* const h = work(stream);
         void* const c32 = work((size_t) chunk * wide * 4);
