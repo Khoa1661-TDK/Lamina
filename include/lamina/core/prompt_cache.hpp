@@ -55,6 +55,11 @@
 
 namespace lamina::core {
 
+/// The note a serve loop without the prompt cache logs at its start: the held conversation goes on alone
+void log_cache_off();
+/// " (<bytes / 1024> KiB a token)": the cells' cost a token, for open's line
+std::string kib_a_token(double bytes);
+
 class SequenceCache {
 public:
     /// `chain_cap`: checkpoints a conversation keeps (0: the cache is off); `ckpt_bytes`: one checkpoint's buffer;
@@ -198,6 +203,8 @@ public:
     State state() const;
     /// One line for the log.
     std::string summary() const;
+    /// summary() on stderr, after "lamina serve: prompt cache: "
+    void log_summary() const;
 
 protected:
     // ---- the engine's state

@@ -378,6 +378,16 @@ void print_request_line(size_t prompt, size_t reused, double prompt_ms, long lon
                  gen_ms > 0 ? 1000.0 * (double) generated / gen_ms : 0.0, finish, tail.c_str());
 }
 
+std::string drafts_tail(long long kept, long long offered) {
+    return offered > 0 ? ", drafts " + std::to_string(kept) + " of " + std::to_string(offered) : std::string();
+}
+
+void log_nonfinite() {
+    std::fprintf(stderr,
+                 "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from the "
+                 "start\n");
+}
+
 std::string picture_cells(const std::string& path, const std::vector<int32_t>& ids, const std::vector<int32_t>& pads,
                           int64_t n_embd, const std::vector<uint64_t>& keys, ImageCells& r) {
     std::vector<VisionImage> imgs;

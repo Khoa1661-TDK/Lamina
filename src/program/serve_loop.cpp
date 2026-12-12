@@ -529,10 +529,9 @@ int ServeLoop::request(const std::string& line) {
     // prompt, before the first `T`); unknown keys are skipped.  Absent keys: greedy, no penalties.
     lamina::program::GenRequest gq;
     rq.spec_min_p = o.spec_min_p;
-    std::string bad =
-        lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, gq, [&](const std::string& key, const char* v) {
-            if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
-        });
+    std::string bad = lamina::program::parse_gen_line(line, geni, gq, [&](const std::string& key, const char* v) {
+        if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
+    });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
     if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
     if (!bad.empty()) {
@@ -1115,7 +1114,7 @@ void ServeLoop::answer(Request& rq) {
     clocks.release_after(o.clocks_hold);
     lamina::program::print_request_line((size_t) rq.n, (size_t) rq.reuse, rq.prompt_ms, (long long) rq.dr.produced,
                                         decode_ms, rq.finish, "");
-    if (pcache->enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache->summary().c_str());
+    if (pcache->enabled()) pcache->log_summary();
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
     check_stack_limit(rv.main_gpu);
     for (const int d : rv.tier_gpus) check_stack_limit(d);

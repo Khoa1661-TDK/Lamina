@@ -83,16 +83,14 @@ struct Serve {
 
     Serve(Engine& e, const lamina::core::CacheOptions& co) : E(e), copt(co) {
         if (copt.chain <= 0) {
-            std::fprintf(stderr, "lamina serve: prompt cache: off (the held conversation continues when a request "
-                                 "extends it)\n");
+            lamina::core::log_cache_off();
             return;
         }
         cache = std::make_unique<Cache>(E, copt);
         cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
         cache->free_rewind = kMaxT;   // (the rings keep kMaxT cells to spare)
-        char per_token[64];
-        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)", (double) E.kv_bytes(1) / 1024.0);
-        cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read", per_token);
+        cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read",
+                    lamina::core::kib_a_token((double) E.kv_bytes(1)));
     }
     void print_cache() {
         if (cache) serve_print("%s\n", cache->cache_line().c_str());
@@ -123,7 +121,7 @@ struct Serve {
     bool parse(const std::string& line, Request& r) {
         const Geometry& g = E.m->g;
         r.geni = proto::has_fields(line, proto::kGenI);
-        std::string bad = lamina::program::parse_gen(line.c_str() + (r.geni ? 5 : 4), r.geni, r.rq);
+        std::string bad = lamina::program::parse_gen_line(line, r.geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx - kMaxT);
         if (bad.empty()) (void) E.logit_bias.set(r.rq.smp.bias, g.n_vocab, r.bias, bad);
         if (bad.empty() && r.geni) {
@@ -153,10 +151,8 @@ struct Serve {
                 r.reuse = 0;
             }
         } else {
-            size_t common = 0;
-            while (common < E.seq.size() && common < ids.size() && E.seq[common] == ids[common]) ++common;
-            if (common > 0 && common == E.seq.size() && common < ids.size()) r.reuse = common;
-            else E.reset();
+            r.reuse = lamina::program::held_extends(E.seq, ids);
+            if (r.reuse == 0) E.reset();
         }
         E.pos = (int64_t) r.reuse;
         E.seq.assign(ids.begin(), ids.begin() + (ptrdiff_t) r.reuse);
@@ -196,8 +192,7 @@ struct Serve {
         if (done < r.fresh) {
             if (cache) cache->shed();
             print_cache();
-            lamina::program::print_done(
-                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) done, 0});
+            lamina::program::print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) done);
             if (cache) cache->spare();
             return false;
         }
@@ -219,9 +214,7 @@ struct Serve {
         std::vector<int32_t>& ids = r.rq.ids;
         lamina::kernels::SamplerParams sp = lamina::program::sampler_params(r.rq.smp);
         sp.logit_bias = r.bias;
-        std::vector<int32_t> hist;   // the penalties' history: the prompt's text (no picture)
-        for (const int32_t t : ids)
-            if (t >= 0) hist.push_back(t);
+        std::vector<int32_t> hist = lamina::program::penalty_history(ids);
         const auto d0 = Clock::now();
         if (!r.rq.score.empty())
             lamina::program::print_logprobs(r.rq.score, r.lg.empty() ? nullptr : r.lg.data(), (int64_t) r.lg.size());
@@ -264,8 +257,7 @@ struct Serve {
         if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {
             E.reset();
             if (cache) cache->poison(0);
-            std::fprintf(stderr, "lamina serve: non-finite logits: the request ends, and the next one reads its "
-                                 "prompt from the start\n");
+            lamina::program::log_nonfinite();
         } else if (cache && E.pos > r.noted) {
             cache->set(r.noted, E.seq.data() + r.noted, E.pos - r.noted);   // the answer's
         }
@@ -280,11 +272,10 @@ struct Serve {
         print_cache();
         lamina::program::print_done({r.produced, r.rq.ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.kept, r.offered,
                                      r.reuse, 0, 0, (long long) r.fresh, 0});
-        lamina::program::print_request_line(
-            r.rq.ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
-            r.offered > 0 ? ", drafts " + std::to_string(r.kept) + " of " + std::to_string(r.offered) : std::string());
+        lamina::program::print_request_line(r.rq.ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
+                                            lamina::program::drafts_tail(r.kept, r.offered));
         if (cache) {
-            std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+            cache->log_summary();
             cache->spare();
         }
     }

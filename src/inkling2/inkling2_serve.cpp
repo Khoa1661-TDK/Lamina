@@ -269,9 +269,7 @@ struct Serve {
 
     Serve(Engine& e, int32_t eos_id, const CacheOpts& co, Drafts& d) : E(e), eos(eos_id), copt(co), dr(d) {
         if (E.snap == nullptr) {
-            std::fprintf(stderr,
-                         "lamina serve: prompt cache: off (the held conversation continues when a request extends "
-                         "it)\n");
+            lamina::core::log_cache_off();
             return;
         }
         cache = std::make_unique<Cache>(E, copt);
@@ -280,9 +278,7 @@ struct Serve {
         // (a conversation that comes back finds its memory in Engine::kv_copy: its own lot's, or the live lot's as it
         // is written - mapped here it would be the lot's the live sequence is in before the return)
         cache->ensure_kv = [this](int64_t cells) { return cells <= E.ctx; };
-        char per_token[64];
-        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)", (double) E.kv_bytes(1) / 1024.0);
-        cache->open(copt, "", per_token);
+        cache->open(copt, "", lamina::core::kib_a_token((double) E.kv_bytes(1)));
     }
 
     // The server's image encoder runs in this process and, where the server has it borrow (its "vision" section's
@@ -390,7 +386,7 @@ struct Serve {
     /// The line into `r` and its pictures' rows: false, the ERR line sent, where the line or a picture is bad
     bool parse(const std::string& line, bool geni, Request& r) {
         const Geometry& g = E.m->g;
-        std::string bad = lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, r.rq);
+        std::string bad = lamina::program::parse_gen_line(line, geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx);
         if (bad.empty()) (void) E.sampling(r.rq.smp, bad);   // the request's chain (decode's)
         if (!bad.empty()) {
@@ -434,14 +430,11 @@ struct Serve {
             }
             r.begin_ms = ms_since(tb);
         } else {
-            size_t common = 0;
-            while (common < live.size() && common < ids.size() && live[common] == ids[common]) ++common;
-            if (common > 0 && common == live.size() && common < ids.size()) r.reuse = common;
-            else E.reset();
+            r.reuse = lamina::program::held_extends(live, ids);
+            if (r.reuse == 0) E.reset();
         }
         {   // (the lookup's history follows the state's tokens: right as far as the last ones go on in these)
-            size_t same = 0;
-            while (same < live.size() && same < r.reuse && live[same] == ids[same]) ++same;
+            const size_t same = lamina::program::same_start(live, ids, r.reuse);
             dr.rewound(same);
             if (same != live.size() || r.reuse != live.size())
                 E.spark_cut((int64_t) same);   // (else the state goes on as it is)
@@ -557,9 +550,8 @@ struct Serve {
                 cache->shed();
             }
             print_cache();
-            lamina::program::print_done({0, ids.size(), r.prompt_ms, 0.0,
-                                         fed == -1 ? proto::kFinishCancel : proto::kFinishLength, 0, 0, r.reuse, 0, 0,
-                                         (long long) r.done, 0});
+            lamina::program::print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) r.done,
+                                              fed == -1 ? proto::kFinishCancel : proto::kFinishLength);
             if (cache) cache->spare();
             E.relax();
             return false;
@@ -576,9 +568,7 @@ struct Serve {
         const long long max_new = r.rq.max_new;
         const std::vector<int32_t>& ids = r.rq.ids;
         dr.begin();
-        std::vector<int32_t> hist;   // the penalties' history: the prompt's text (not a picture's cells)
-        for (const int32_t t : ids)
-            if (t >= 0) hist.push_back(t);
+        std::vector<int32_t> hist = lamina::program::penalty_history(ids);
         if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the read left (row 0)
             std::vector<float> row;
             E.host_logits(0, row);
@@ -606,9 +596,7 @@ struct Serve {
                                                                      // continued
             live.clear();
             if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
-            std::fprintf(stderr,
-                         "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
-                         "the start\n");
+            lamina::program::log_nonfinite();
         }
         r.decode_ms = ms_since(d0);
         E.prof_print("generation");
@@ -628,7 +616,7 @@ struct Serve {
         lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
                                             dr.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());
         if (cache) {
-            std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+            cache->log_summary();
             cache->spare();
         }
         E.relax();
@@ -1107,9 +1095,7 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
             return 1;
         }
         dr.begin();
-        std::vector<int32_t> seq = prompt, hist;   // (the penalties' history: the prompt's text, not a picture's cells)
-        for (const int32_t t : prompt)
-            if (t >= 0) hist.push_back(t);
+        std::vector<int32_t> seq = prompt, hist = lamina::program::penalty_history(prompt);
         run_windows(
             E, dr, seq, hist, along ? (long long) forced.size() : o.n_gen,
             [&](int32_t t) {

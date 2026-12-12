@@ -155,6 +155,15 @@ inline bool parse_id_list(const char* s, std::vector<int32_t>& out, std::string&
     return true;
 }
 
+/// The penalties' history of a prompt: its text's ids, not a picture's cells (their ids negative), as llama.cpp's
+/// sampler counts them
+inline std::vector<int32_t> penalty_history(const std::vector<int32_t>& ids) {
+    std::vector<int32_t> hist;
+    for (const int32_t t : ids)
+        if (t >= 0) hist.push_back(t);
+    return hist;
+}
+
 /// "1,2,3" (or space-separated) -> ids, up to the first character that is not part of the list (the GPU lists the
 /// family switch writes)
 inline std::vector<int32_t> parse_ids(const char* s) {

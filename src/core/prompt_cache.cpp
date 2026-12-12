@@ -1168,4 +1168,17 @@ std::string SequenceCache::summary() const {
     return buf;
 }
 
+void SequenceCache::log_summary() const { std::fprintf(stderr, "lamina serve: prompt cache: %s\n", summary().c_str()); }
+
+void log_cache_off() {
+    std::fprintf(stderr,
+                 "lamina serve: prompt cache: off (the held conversation continues when a request extends it)\n");
+}
+
+std::string kib_a_token(double bytes) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, " (%.1f KiB a token)", bytes / 1024.0);
+    return buf;
+}
+
 }   // namespace lamina::core

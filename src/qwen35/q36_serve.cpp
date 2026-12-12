@@ -1074,8 +1074,7 @@ struct Serve {
                 cache->shed();
             }
             print_cache();
-            lamina::program::print_done(
-                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) got, 0});
+            lamina::program::print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) got);
             if (r.adm) serve_print("BADM %d 0\n", r.slot);
             cache_idle();
             return false;
@@ -1159,7 +1158,7 @@ struct Serve {
                      "%.0f ms (%.1f tok/s)%s\n",
                      r.slot, r.s, ids.size(), r.reuse, (long long) r.fresh, r.prompt_ms,
                      r.prompt_ms > 0 ? 1000.0 * (double) r.fresh / r.prompt_ms : 0.0, cont ? "" : ", done at once");
-        if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+        if (cache) cache->log_summary();
         cache_idle();
     }
 
@@ -1231,9 +1230,7 @@ struct Serve {
             ss.live.clear();
             ss.imgs.clear();
             if (cache) cache->poison(r.s);   // (nor is anything else the cache holds: forgotten at the next request)
-            std::fprintf(stderr,
-                         "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
-                         "the start\n");
+            lamina::program::log_nonfinite();
         } else if (cache && ss.live.size() > ids.size()) {   // the tokens the state took while it decoded
             cache->set((int64_t) ids.size(), ss.live.data() + ids.size(), (int64_t) (ss.live.size() - ids.size()));
         }
@@ -1255,7 +1252,7 @@ struct Serve {
                                             "; session " + std::to_string(r.s) + ", drafts accepted " +
                                                 std::to_string(r.accepted) + " of " + std::to_string(r.offered) + ", " +
                                                 std::to_string(E.looked - r.looked0) + " windows looked up");
-        if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+        if (cache) cache->log_summary();
         cache_idle();
     }
 
