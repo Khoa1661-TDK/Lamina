@@ -56,9 +56,10 @@ struct LayerCells {
     int ring = 0;   // > 0: a ring of that many cells (a window layer)
 };
 
-constexpr int kChunkCells = 256;   // the decode attention's cells a chunk (gemma4_kernels.cuh's kChunk)
-constexpr int kNoImage = -1;       // Engine::pimg: no image of the input yet
-constexpr int kQ81Image = -2;      // ... the MMVQ's q8_1 image in xq (MMQ's: its format's MMQ::ds_layout)
+constexpr int kChunkCells = 256;     // the decode attention's cells a chunk in a full layer, the context's granularity
+constexpr int kSwaChunkCells = 64;   // ... in a window layer (more blocks over its few cells)
+constexpr int kNoImage = -1;         // Engine::pimg: no image of the input yet
+constexpr int kQ81Image = -2;        // ... the MMVQ's q8_1 image in xq (MMQ's: its format's MMQ::ds_layout)
 
 struct Engine {
     Model* m = nullptr;

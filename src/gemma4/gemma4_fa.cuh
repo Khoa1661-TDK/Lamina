@@ -297,15 +297,15 @@ template <int HD, int MT> struct DecSmem {
 
 /// Decode attention on the tensor cores (flash-decoding): T <= kMaxT rows at positions *pos0 + t, each seeing the cells
 /// [lo_r, p_r] (a full layer: from 0; a window layer: its last `window` positions).  A block takes one chunk of
-/// kChunkCells cells of one KV head for MT m-tiles of the T G query rows (row r: token r / G, query head r % G; grid z:
+/// `chunk` cells of one KV head for MT m-tiles of the T G query rows (row r: token r / G, query head r % G; grid z:
 /// the next MT m-tiles), the layout of k_fa: a warp a part of the dims (kDecDW) of its m-tile, the parts' scores summed
 /// through shared memory, K and V in tiles of kDecBc cells.  Writes each row's partial accumulator, maximum and sum for
 /// the chunk as k_attn_dec does (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  grid
 /// (n_chunk, HKV, ceil(T G / (16 MT))), block dec_threads<HD, MT>(), dynamic shared sizeof(DecSmem<HD, MT>).
 template <int HD, int MT>
 __global__ void __launch_bounds__(dec_threads<HD, MT>())
-k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, int T, int H, int window, int n_chunk,
-         float* __restrict__ pacc, float* __restrict__ pm, float* __restrict__ pl) {
+k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, int T, int H, int window, int chunk,
+         int n_chunk, float* __restrict__ pacc, float* __restrict__ pm, float* __restrict__ pl) {
     constexpr int NP = dec_parts<HD>(), KS = kDecDW / 16, OT = kDecDW / 8, J = HD / 8, R = 16 * MT;
     extern __shared__ __align__(16) unsigned char dec_raw[];
     DecSmem<HD, MT>& sm = *reinterpret_cast<DecSmem<HD, MT>*>(dec_raw);
@@ -320,8 +320,8 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
     const int p_first = *pos0, posA = p_first + tA, posB = p_first + tB;
     const int lo = window > 0 ? max(0, p_first - window + 1) : 0;
     const int t_first = row0 / G, t_last = (min(n_rows, row0 + R) - 1) / G;   // the block's tokens
-    const int c0 = lo + (int) blockIdx.x * kChunkCells;
-    const int end = min(c0 + kChunkCells, p_first + t_last + 1);
+    const int c0 = lo + (int) blockIdx.x * chunk;
+    const int end = min(c0 + chunk, p_first + t_last + 1);
     if (c0 >= end) return;
     // every row of the block sees the cells [open_lo, open_hi): a tile within them needs no mask
     const int open_hi = p_first + t_first + 1, open_lo = window > 0 ? p_first + t_last - window + 1 : 0;

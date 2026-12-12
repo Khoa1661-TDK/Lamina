@@ -16,11 +16,10 @@ using lamina::kernels::gelu_tanh;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
-constexpr int kThreads = 256;         // an element-wise kernel's block
-constexpr int kRowThreads = 1024;     // a row kernel's block (a row a block: a window's few rows read at once)
-constexpr int kChunk = kChunkCells;   // the decode attention's cells a chunk
-constexpr int kMaxExperts = 256;      // the router's experts at most
-constexpr int kMaxPicks = 16;         // its picks at most
+constexpr int kThreads = 256;       // an element-wise kernel's block
+constexpr int kRowThreads = 1024;   // a row kernel's block (a row a block: a window's few rows read at once)
+constexpr int kMaxExperts = 256;    // the router's experts at most
+constexpr int kMaxPicks = 16;       // its picks at most
 
 /// Sum over the block (blockDim.x a multiple of 32, up to 1024): every thread gets it
 __device__ __forceinline__ float block_sum(float v) {
@@ -158,15 +157,15 @@ __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, c
 }
 
 /// Decode attention (flash-decoding): T <= 8 rows at positions *pos0 + t, each seeing the cells [lo_r, p_r] (a full
-/// layer: from 0; a window layer: its last `window` positions).  A block takes one chunk of kChunk cells of one KV head
-/// for `np` of its (row, query head) pairs, a warp each (pair i: row i / G, head i % G of the KV head's G = H / HKV),
-/// with kDecWarps warps at least (the others only load).  The chunk's K and V go through shared memory in tiles (FP16)
-/// in two stages through cp.async, the next tile's copies in flight while one is read, each read once for the block's
-/// pairs: a cell's score on 32 / tile lanes (the dims in an order rotated by the lane, so the lanes read distinct
-/// banks), then a lane holds HD / 32 of the pair's outputs.  Writes each pair's partial accumulator, max and sum for
-/// the chunk (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  The chunks start at the
-/// first row's window (`window` 0: at 0).  grid (n_chunk, HKV, ceil(T G / np)), block 32 max(np, kDecWarps), dynamic
-/// shared attn_smem<HD>(np).
+/// layer: from 0; a window layer: its last `window` positions).  A block takes one chunk of `chunk` cells of one KV
+/// head for `np` of its (row, query head) pairs, a warp each (pair i: row i / G, head i % G of the KV head's G = H /
+/// HKV), with kDecWarps warps at least (the others only load).  The chunk's K and V go through shared memory in tiles
+/// (FP16) in two stages through cp.async, the next tile's copies in flight while one is read, each read once for the
+/// block's pairs: a cell's score on 32 / tile lanes (the dims in an order rotated by the lane, so the lanes read
+/// distinct banks), then a lane holds HD / 32 of the pair's outputs.  Writes each pair's partial accumulator, max and
+/// sum for the chunk (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  The chunks start
+/// at the first row's window (`window` 0: at 0).  grid (n_chunk, HKV, ceil(T G / np)), block 32 max(np, kDecWarps),
+/// dynamic shared attn_smem<HD>(np).
 template <int HD> __host__ __device__ constexpr int attn_tile() { return HD >= 512 ? 16 : 32; }
 template <int HD> __host__ __device__ constexpr size_t attn_stage() {   // a stage's K and V tiles, in bytes
     return (size_t) 2 * attn_tile<HD>() * HD * sizeof(__half);
@@ -177,7 +176,8 @@ template <int HD> __host__ __device__ constexpr size_t attn_smem(int pairs) {
 constexpr int kDecWarps = 4;
 template <int HD>
 __global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const int32_t* pos0, int T, int H, int np,
-                                                  int window, int n_chunk, float* pacc, float* pm, float* pl) {
+                                                  int window, int chunk, int n_chunk, float* pacc, float* pm,
+                                                  float* pl) {
     constexpr int TILE = attn_tile<HD>(), LPC = 32 / TILE, SPAN = HD / 2 / LPC, PER = HD / 32, PIECES = HD / 8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     float* qs = reinterpret_cast<float*>(smem_raw + 2 * attn_stage<HD>());
@@ -189,8 +189,8 @@ __global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const
     const int p_first = *pos0, p_r = p_first + r;
     const int lo = window > 0 ? max(0, p_first - window + 1) : 0;
     const int p_last = p_first + (min(n_pairs, pair0 + np) - 1) / G;   // the block's last row's position
-    const int c0 = lo + (int) blockIdx.x * kChunk;
-    const int end = min(c0 + kChunk, p_last + 1);
+    const int c0 = lo + (int) blockIdx.x * chunk;
+    const int end = min(c0 + chunk, p_last + 1);
     if (c0 >= end) return;
     const int my_lo = window > 0 ? max(0, p_r - window + 1) : 0;
     // a tile's K then V into stage `st` (its cells from `base`, up to the chunk's end)
@@ -271,11 +271,11 @@ __global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const
 
 /// The chunks' partials merged into out [T][H][HD]: grid T H, block HD
 __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const int32_t* pos0, int H,
-                             int window, int n_chunk, float* out) {
+                             int window, int chunk, int n_chunk, float* out) {
     const int row = (int) blockIdx.x, t = row / H, d = (int) threadIdx.x, HD = (int) blockDim.x;
     const int p_first = *pos0, p_r = p_first + t;
     const int lo = window > 0 ? max(0, p_first - window + 1) : 0;
-    const int nc = min(n_chunk, (p_r - lo) / kChunk + 1);
+    const int nc = min(n_chunk, (p_r - lo) / chunk + 1);
     float M = -INFINITY;
     for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) row * n_chunk + c]);
     float num = 0.f, den = 0.f;

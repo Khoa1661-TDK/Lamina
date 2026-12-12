@@ -35,7 +35,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) 
     st = lamina::core::stream_new();
     tmax = std::max(kMaxT, prefill);   // (a picture's rows in one chunk: one more than --prefill's needs it raised)
     ring = g.n_swa + kMaxT;
-    chunks_swa = (int) ((ring + kChunkCells - 1) / kChunkCells) + 1;
+    chunks_swa = (int) ((ring + kSwaChunkCells - 1) / kSwaChunkCells) + 1;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
     size_t q_w = 0, kv_w = 0, kv_swa = 0, ff = 0, hd_most = 0;
     for (const Layer& L : m->layers) {
