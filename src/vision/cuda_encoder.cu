@@ -706,7 +706,10 @@ private:
 
     /// A matrix as the file has it: F16 as it is, BF16 turned to FP16, Q8_0 as blocks (or, for FP16 products, its
     /// values), F32 as it is.
-    Mat mat(const std::string& name, int64_t n_out, int64_t n_in) {
+    /// How a matrix's products read their rows: any of mul's ways, or FP16 rows alone (mul16's: q, k and v over one
+    /// rounded input)
+    enum class Input { any, fp16 };
+    Mat mat(const std::string& name, int64_t n_out, int64_t n_in, Input input = Input::any) {
         const TensorInfo* info = proj_.find(name);
         if (info == nullptr) throw std::runtime_error("the projector has no tensor " + name);
         if (info->ne[0] != n_in || info->ne[1] != n_out || info->ne[2] != 1)
@@ -735,7 +738,7 @@ private:
                 throw std::runtime_error("the tensor " + name + " is Q8_0 with rows that are no whole blocks");
             // the blocks as they are; a matrix MMQ has no tile for here is multiplied as FP16 values too
             m.type = kQ8_0;
-            m.fp16 = q8_fp16_ || !mmq::fits(kQ8_0, n_out);
+            m.fp16 = input == Input::fp16 || q8_fp16_ || !mmq::fits(kQ8_0, n_out);
             m.d = dmalloc(bytes + kWeightPad);
             to_device(m.d, raw.data(), bytes);
             if (!measuring_) ck(cudaMemsetAsync((uint8_t*) m.d + bytes, 0, kWeightPad, st_), "a weight's tail");
@@ -971,9 +974,9 @@ private:
                 l.qkv = mat(b + "attn_qkv.weight", 3 * E, E);
                 l.qkv_b = vec(b + "attn_qkv.bias", 3 * E);
             } else {
-                l.q = mat(b + "attn_q.weight", E, E);
-                l.k = mat(b + "attn_k.weight", E, E);
-                l.v = mat(b + "attn_v.weight", E, E);
+                l.q = mat(b + "attn_q.weight", E, E, Input::fp16);
+                l.k = mat(b + "attn_k.weight", E, E, Input::fp16);
+                l.v = mat(b + "attn_v.weight", E, E, Input::fp16);
                 std::vector<float> bias((size_t) 3 * E, 0.0f);
                 int at = 0;
                 for (const char* n : {"attn_q.bias", "attn_k.bias", "attn_v.bias"}) {
