@@ -1180,6 +1180,26 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+namespace detail {
+/// `ints`, then `reals`, under `a` (the architecture and a dot): present, integers and numbers; "" or the first that
+/// is not
+template <size_t NI, size_t NR>
+std::string check_keys(const GgufFile& f, const std::string& a, const char* const (&ints)[NI],
+                       const char* const (&reals)[NR]) {
+    for (const char* k : ints) {
+        const MetaValue* v = f.get(a + k);
+        if (!v) return "missing " + a + k;
+        if (!v->is_int()) return a + k + " is not an integer";
+    }
+    for (const char* k : reals) {
+        const MetaValue* v = f.get(a + k);
+        if (!v) return "missing " + a + k;
+        if (!v->is_num()) return a + k + " is not a number";
+    }
+    return {};
+}
+}   // namespace detail
+
 /// Hy4-flash's keys, present and of their types (integers, reals; arrays: per-layer arrays of `block_count`); the
 /// shapes and the rest are lamina/hy4/geometry.hpp's (hy4::read_geometry), which the engine path reads.
 inline std::string check_architecture_hy4(const GgufFile& g) {
@@ -1203,16 +1223,7 @@ inline std::string check_architecture_hy4(const GgufFile& g) {
         "attention.sliding_window",
     };
     static const char* const reals[] = {"rope.freq_base", "rope.freq_base_swa", "attention.layer_norm_rms_epsilon"};
-    for (const char* k : nums) {
-        const MetaValue* v = g.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_int()) return a + k + " is not an integer";
-    }
-    for (const char* k : reals) {
-        const MetaValue* v = g.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_num()) return a + k + " is not a number";
-    }
+    if (std::string e = detail::check_keys(g, a, nums, reals); !e.empty()) return e;
     const uint64_t n = g.get(a + "block_count")->u;
     for (const char* k : {"attention.head_count", "attention.sliding_window_pattern"}) {
         const MetaValue* v = g.get(a + k);
@@ -1249,16 +1260,7 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
         "attention.layer_norm_rms_epsilon", "attention.qk_clip",    "attention.relative_clip",
         "attention.log_scale_alpha",        "activation.situ_beta", "activation.situ_linear_beta",
     };
-    for (const char* k : nums) {
-        const MetaValue* v = f.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_int()) return a + k + " is not an integer";
-    }
-    for (const char* k : reals) {
-        const MetaValue* v = f.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_num()) return a + k + " is not a number";
-    }
+    if (std::string e = detail::check_keys(f, a, nums, reals); !e.empty()) return e;
     const MetaValue* p = f.get(a + "attention.sliding_window_pattern");
     if (!p || p->type != MetaType::ARRAY) return "missing " + a + "attention.sliding_window_pattern";
     return {};
@@ -1274,16 +1276,7 @@ inline std::string check_architecture_gemma4(const GgufFile& f) {
         "rope.dimension_count", "rope.dimension_count_swa", "attention.sliding_window",
     };
     static const char* const reals[] = {"attention.layer_norm_rms_epsilon", "rope.freq_base", "rope.freq_base_swa"};
-    for (const char* k : nums) {
-        const MetaValue* v = f.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_int()) return a + k + " is not an integer";
-    }
-    for (const char* k : reals) {
-        const MetaValue* v = f.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_num()) return a + k + " is not a number";
-    }
+    if (std::string e = detail::check_keys(f, a, nums, reals); !e.empty()) return e;
     for (const char* k : {"attention.sliding_window_pattern", "attention.head_count_kv", "feed_forward_length"})
         if (!f.get(a + k)) return "missing " + a + k;
     return {};
