@@ -371,35 +371,6 @@ __global__ void k_pick_tail(int32_t* pick, int n0, const int32_t* ids) {
     if (*pick >= n0) *pick = ids[*pick - n0];
 }
 
-/// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
-/// holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r].  The order inside an expert is
-/// the atomics' (no output depends on it: every row's products are its own).  cnt / cur: n_expert ints of scratch.
-__global__ void k_route_count(const int32_t* ids, int n_ent, int32_t* cnt) {
-    const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e < n_ent) atomicAdd(&cnt[ids[e]], 1);
-}
-__global__ void k_route_scan(const int32_t* cnt, int n_expert, int32_t* bounds, int32_t* cur, int32_t* max_rows) {
-    if (threadIdx.x != 0) return;
-    int pos = 0, mx = 0;
-    for (int x = 0; x < n_expert; ++x) {
-        bounds[x] = pos;
-        cur[x] = pos;
-        pos += cnt[x];
-        mx = max(mx, cnt[x]);
-    }
-    bounds[n_expert] = pos;
-    *max_rows = mx;
-}
-__global__ void k_route_scatter(const int32_t* ids, int n_ent, int K_, int32_t* cur, int32_t* dst, int32_t* src,
-                                int32_t* inv) {
-    const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= n_ent) return;
-    const int r = atomicAdd(&cur[ids[e]], 1);
-    dst[r] = e;
-    src[r] = e / K_;
-    inv[e] = r;   // entry e's sorted row: where its down product lands
-}
-
 /// The probability of the largest of n logits under their softmax, 1 / sum(exp(l - max)): one block (blockDim a
 /// multiple of 32, up to 1024)
 __global__ void k_pmax(const float* lg, int n, float* out) {

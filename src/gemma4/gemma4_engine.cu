@@ -314,10 +314,7 @@ void Engine::route_sorted(const Layer& L, int T) {
     K::gemm32(r, gscr, st);
     g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
     // the entries sorted by expert; the most rows one has and the bounds on the host (MMQ's tiles)
-    CK(cudaMemsetAsync(rcnt, 0, (size_t) E * 4, st));
-    g4k::k_route_count<<<grid1(n_ent), kThreads, 0, st>>>(ids, n_ent, rcnt);
-    g4k::k_route_scan<<<1, 32, 0, st>>>(rcnt, E, rbounds, rcur, rmax);
-    g4k::k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
+    CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
     CK(cudaMemcpyAsync(hroute, rmax, 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(hroute + 1, rbounds, ((size_t) E + 1) * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));

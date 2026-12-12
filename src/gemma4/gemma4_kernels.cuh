@@ -1,9 +1,9 @@
 // src/gemma4/gemma4_kernels.cuh - the Gemma 4 path's own kernels beside the shared ones: the embedding's scale, the
 // per-layer inputs (E2B, E4B), the norms (each fused with the residual add before it and the norm after it), the
 // attention's preparation (q, k and v normed, RoPE, the cells' store), the decode attention (flash-decoding over
-// 256-cell chunks, the window layers over their ring) and its merge, GEGLU, the router's top-k, a prompt chunk's
-// entries sorted by expert, the experts' combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part of
-// gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
+// 256-cell chunks, the window layers over their ring) and its merge, GEGLU, the router's top-k, the experts' combine,
+// the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part of gemma4_engine.cu: included there alone, inside
+// an anonymous namespace, after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
 // eps) then times its weight; RoPE is NEOX's with ggml-cuda's theta (pos * theta_scale^i / freq_factor); GELU is the
@@ -403,35 +403,6 @@ __global__ void k_route_rows(const float* lg, const float* dscale, int E, int K,
     for (int e = (int) threadIdx.x; e < E; e += 32) pr[e] = lg[(size_t) blockIdx.x * E + e];
     __syncwarp();
     route_pick(pr, dscale, E, K, ids + (size_t) blockIdx.x * K, wts + (size_t) blockIdx.x * K);
-}
-
-/// A prompt chunk's entries (row t's pick k: entry t K + k) sorted by expert: their counts, then each expert's first
-/// sorted row (bounds, E + 1) and the most rows one has, then each entry's sorted row (inv), the entry and its token in
-/// that row (dst, src).  The order within an expert follows the atomics; every row's sums are its own.
-__global__ void k_route_count(const int32_t* ids, int n_ent, int32_t* cnt) {
-    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (e < n_ent) atomicAdd(&cnt[ids[e]], 1);
-}
-__global__ void k_route_scan(const int32_t* cnt, int E, int32_t* bounds, int32_t* cur, int32_t* max_rows) {
-    if (threadIdx.x != 0) return;
-    int at = 0, mx = 0;
-    for (int x = 0; x < E; ++x) {
-        bounds[x] = at;
-        cur[x] = at;
-        at += cnt[x];
-        mx = max(mx, cnt[x]);
-    }
-    bounds[E] = at;
-    *max_rows = mx;
-}
-__global__ void k_route_scatter(const int32_t* ids, int n_ent, int K, int32_t* cur, int32_t* dst, int32_t* src,
-                                int32_t* inv) {
-    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (e >= n_ent) return;
-    const int r = atomicAdd(&cur[ids[e]], 1);
-    dst[r] = e;
-    src[r] = e / K;
-    inv[e] = r;
 }
 
 /// out[r] = gelu(gate) * up of rows [2 nf] (gate's nf values, then up's: the fused gate_up's GGUF rows) over `rows`

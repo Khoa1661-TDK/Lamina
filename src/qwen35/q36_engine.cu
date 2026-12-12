@@ -511,10 +511,8 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
         // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
         // combine reads through entry -> sorted row
         const int ne = (int) g.n_expert;
-        CK(cudaMemsetAsync(rcnt, 0, (size_t) ne * 4, st));
-        k_route_count<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, rcnt);
-        k_route_scan<<<1, 32, 0, st>>>(rcnt, ne, rbounds, rcur, rmax);
-        k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
+        CK(lamina::kernels::sort_entries(ids, (int) n_ent, Kp, ne, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv,
+                                         st));
         CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
         if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));

@@ -114,7 +114,7 @@ struct Card {
     uint16_t* x16 = nullptr;               // [tmax][widest input] the chunk's input in that matrix's 16-bit form
     int p16 = kNoImage;                    // the form x16 holds px in (kF16Image, kBF16Image)
     __half *sk = nullptr, *sv = nullptr;   // a window layer's own K and V [tmax][HKV][hd] until the chunk is done
-    // the experts' entries sorted by expert (gemma4_kernels.cuh's k_route_*), MMQ's row map, their products' rows
+    // the experts' entries sorted by expert (expert_groups.cuh's sort_entries), MMQ's row map, their products' rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
     int64_t ident_rows = 0;
     int32_t* hroute = nullptr;                                  // pinned: the most rows an expert has, then the bounds
