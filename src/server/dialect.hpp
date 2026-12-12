@@ -162,9 +162,11 @@ public:
     /// medium is its high)
     json kwargs(const json& kwargs) const;
     /// the tags a prompt's pictures and video groups are written with: a picture's start and its rows' pad, a group's
-    /// pad ("": the template has no place for it)
+    /// pad ("": the template has no place for it), a picture's end. Without an end the template writes the start
+    /// before the pad, the rows following it; with one (Gemma 4's) the pad alone, the rows going between the start
+    /// and the end in its place, as mtmd puts them.
     struct MediaTags {
-        std::string image_start, image_pad, video_pad;
+        std::string image_start, image_pad, video_pad, image_end;
     };
     MediaTags media_tags() const;
     /// a video's marker as the template writes it, and what takes its place: its frame groups' text, each its time

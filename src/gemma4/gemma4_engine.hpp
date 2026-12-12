@@ -85,14 +85,17 @@ struct Engine {
     // the decode attention's partials: [rows][heads][chunks] of the widest head
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
     int chunks_full = 0, chunks_swa = 0;   // a full layer's chunks over the context, a window layer's
-    // pictures (--vision): a forward's rows that take a picture's rows in place of the embedding's
+    // pictures (--vision): a forward's rows that take a picture's rows in place of the embedding's; in the window
+    // layers a picture's rows see the whole picture, as mtmd decodes it (non-causal, its window kept)
     bool vision = false;
     float* d_img = nullptr;     // the request's picture rows [n][n_embd]
     size_t img_cap = 0;         // floats
-    int32_t* d_map = nullptr;   // [tmax] a forward's row -> picture row (-1: text)
+    int32_t* d_map = nullptr;   // [2 tmax] a forward's row -> picture row (-1: text), then the last position each row
+                                // sees in a window layer (its own; a picture row's: its picture's last)
     int32_t* h_map = nullptr;   // pinned
     bool map_on = false;
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
+    bool img_held = false;                              // d_img holds them (feed's first chunk uploads them)
 
     // ---- a prompt chunk's (T > kMaxT)
     bool use_mmq = false;   // its products on MMQ (every matrix's format and width takes it), else the MMVQ's pieces
@@ -132,6 +135,11 @@ struct Engine {
 
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);
+    /// A prompt chunk's rows from position pos: at most T, fewer where a picture of img would be split (a picture
+    /// starts the next chunk)
+    int chunk_rows(int T) const;
+    /// img's rows for the T rows from position pos: d_img (the request's, once), d_map, map_on
+    void stage_pictures(int T);
     /// T <= kMaxT rows (put_tokens' tokens) at the position `pos` through every layer; the last `heads` rows' logits
     /// (soft-capped) in `logits` and their greedy picks in `pick`.  The position does not move (advance()).
     void forward(int T, int heads);

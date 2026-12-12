@@ -293,7 +293,8 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
             throw RequestError("this model's chat template has no place for a picture");
         const int32_t pad = tags.image_pad.empty() ? -1 : tok.encode(tags.image_pad, true)[0],
                       start = tok.encode(tags.image_start, true)[0],
-                      vpad = tags.video_pad.empty() ? -1 : tok.encode(tags.video_pad, true)[0];
+                      vpad = tags.video_pad.empty() ? -1 : tok.encode(tags.video_pad, true)[0],
+                      ending = tags.image_end.empty() ? -1 : tok.encode(tags.image_end, true)[0];
         // an image URL is downloaded first, outside the turn: under it, a slow server held every other request; so
         // are a video's frames read
         std::vector<Medium> items;
@@ -324,8 +325,8 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         std::vector<int64_t> rows;
         for (const EncodedMedium& e : encoded) rows.insert(rows.end(), e.rows.begin(), e.rows.end());
         // one pad per picture or video group -> one per row; only the markers the template (and
-        // ChatForm::video_text) write (right after their start tag) are media, the same text inside a message stays
-        // text
+        // ChatForm::video_text) write (right after their start tag, or a pad the form wraps) are media, the same text
+        // inside a message stays text
         const std::vector<int32_t> literal = pad < 0 ? std::vector<int32_t>() : tok.encode(tags.image_pad, false),
                                    vliteral = vpad < 0 ? std::vector<int32_t>() : tok.encode(tags.video_pad, false);
         std::vector<int32_t> out;
@@ -333,9 +334,11 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         for (size_t j = 0; j < ids.size(); ++j) {
             const int32_t t = ids[j];
             const bool media_pad = t == pad || t == vpad;
-            if (media_pad && j > 0 && ids[j - 1] == start) {
+            if (media_pad && (ending >= 0 || (j > 0 && ids[j - 1] == start))) {
                 if (k == rows.size()) throw RequestError("the prompt and its images do not match");
+                if (ending >= 0) out.push_back(start);
                 out.insert(out.end(), (size_t) rows[k], t);
+                if (ending >= 0) out.push_back(ending);
                 ++k;
             } else if (t == pad) {
                 out.insert(out.end(), literal.begin(), literal.end());

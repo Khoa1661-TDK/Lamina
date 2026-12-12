@@ -54,20 +54,28 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
     g4k::k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, pos0, H, window, n_chunk, out);
 }
 
-/// A prompt chunk's attention of a layer (gemma4_fa.cuh): its dynamic shared memory allowed on the first launch
-template <int HD>
+/// A prompt chunk's attention of a layer (gemma4_fa.cuh), `see` its pictures' rows' reach (null: none): the kernel's
+/// dynamic shared memory allowed on its first launch
+template <int HD, bool PICTURES>
 void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
-               cudaStream_t st) {
+               const int32_t* see, cudaStream_t st) {
     static const bool set = [] {
-        CK(cudaFuncSetAttribute(g4fa::k_fa<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CK(cudaFuncSetAttribute(g4fa::k_fa<HD, PICTURES>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(g4fa::Smem<HD>)));
         return true;
     }();
     (void) set;
     const int tt = g4fa::rows<HD>() / (H / HKV);
-    g4fa::k_fa<HD>
+    g4fa::k_fa<HD, PICTURES>
         <<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, sizeof(g4fa::Smem<HD>), st>>>(
-            q, src, out, T, H, p0, window);
+            q, src, out, T, H, p0, window, see);
+}
+
+template <int HD>
+void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
+               const int32_t* see, cudaStream_t st) {
+    if (see != nullptr) fa_launch<HD, true>(q, src, out, T, H, HKV, p0, window, see, st);
+    else fa_launch<HD, false>(q, src, out, T, H, HKV, p0, window, see, st);
 }
 
 }   // namespace
@@ -121,16 +129,18 @@ void Engine::attention(const Layer& L, int li, int T) {
     mm(L.wk, kp, T);
     if (L.wv.d) mm(L.wv, vp, T);
     // a prompt chunk's window layer keeps its own K and V apart until its attention is done (its ring holds a
-    // window's rows past the window, fewer than the chunk's)
-    const bool prompt = T > kMaxT, apart = prompt && !L.full;
+    // window's rows past the window, fewer than the chunk's); a forward with a picture's rows is one too (its window
+    // layers' rows see later ones)
+    const bool prompt = T > kMaxT || map_on, apart = prompt && !L.full;
     g4k::k_qkv<<<dim3((unsigned) (L.n_head + 2 * L.n_kv), (unsigned) T), L.hd, 0, st>>>(
         qp, kp, L.wv.d ? vp : nullptr, L.q_norm, L.k_norm, qr, cells_of(c), apart ? sk : nullptr, apart ? sv : nullptr,
         L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.full ? m->rope_ff : nullptr, pos0, g.eps);
     const int window = L.full ? 0 : (int) g.n_swa;
     if (prompt) {
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
-        if (L.hd == 512) fa_launch<512>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, st);
-        else fa_launch<256>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, st);
+        const int32_t* see = map_on && !L.full ? d_map + tmax : nullptr;
+        if (L.hd == 512) fa_launch<512>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
+        else fa_launch<256>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
         if (apart) {   // the chunk's last rows into the ring
             const int n = std::min(T, c.ring);
             g4fa::k_ring_put<<<dim3((unsigned) n, (unsigned) L.n_kv), L.hd / 8, 0, st>>>(sk, sv, c.k, c.v, T, n, L.n_kv,

@@ -33,7 +33,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) 
     m = &model;
     const Geometry& g = m->g;
     st = lamina::core::stream_new();
-    tmax = std::max(kMaxT, prefill);
+    tmax = std::max(kMaxT, prefill);   // (a picture's rows in one chunk: one more than --prefill's needs it raised)
     ring = g.n_swa + kMaxT;
     chunks_swa = (int) ((ring + kChunkCells - 1) / kChunkCells) + 1;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
@@ -141,6 +141,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) 
     }
     ctx = std::max<int64_t>(kChunkCells, (max_ctx + kChunkCells - 1) / kChunkCells * kChunkCells);
     chunks_full = (int) (ctx / kChunkCells);
+    if (vision) {
+        d_map = dalloc<int32_t>((size_t) 2 * tmax);
+        CK(lamina::core::hmalloc(&h_map, (size_t) 2 * tmax * sizeof(int32_t), cudaHostAllocDefault));
+    }
     // the decode attention's partials: a window's rows' heads over the most chunks
     const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);
     pacc = dzero<float>(parts * hd_most);
@@ -179,17 +183,52 @@ void Engine::reset() {
     seq.clear();
 }
 
+int Engine::chunk_rows(int T) const {
+    if (img == nullptr) return T;
+    for (const auto& pc : img->pictures)
+        if (pc.cell > pos && pc.cell < pos + T && pc.cell + pc.n > pos + T) return (int) (pc.cell - pos);
+    return T;
+}
+
+void Engine::stage_pictures(int T) {
+    map_on = false;
+    if (img == nullptr || img->pictures.empty()) return;
+    CK(cudaStreamSynchronize(st));   // (h_map's last copy read, d_img's last forward done)
+    if (!img_held) {                 // the request's rows
+        if (img->rows.size() > img_cap) {
+            if (d_img != nullptr) CK(lamina::core::dfree(d_img));
+            img_cap = img->rows.size();
+            d_img = dalloc<float>(img_cap);
+        }
+        CK(cudaMemcpyAsync(d_img, img->rows.data(), img->rows.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        img_held = true;
+    }
+    for (int t = 0; t < T; ++t) {
+        const int64_t p = pos + t;
+        h_map[t] = img->row(p);
+        h_map[tmax + t] = (int32_t) p;
+        map_on = map_on || h_map[t] >= 0;
+    }
+    for (const auto& pc : img->pictures)
+        for (int64_t p = std::max(pc.cell, pos); p < std::min(pc.cell + pc.n, pos + T); ++p)
+            h_map[tmax + (p - pos)] = (int32_t) (pc.cell + pc.n - 1);
+    if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) 2 * tmax * 4, cudaMemcpyHostToDevice, st));
+}
+
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     int64_t done = 0;
+    img_held = false;
     while (done < n) {
-        const int T = (int) std::min<int64_t>(tmax, n - done);
+        const int T = chunk_rows((int) std::min<int64_t>(tmax, n - done));
         put_tokens(toks + done, T);
+        stage_pictures(T);
         forward(T, done + T == n ? 1 : 0);
         seq.insert(seq.end(), toks + done, toks + done + T);
         advance(T);
         done += T;
         if (on_chunk && !on_chunk(done)) break;
     }
+    map_on = false;   // (the decode's forwards are text)
     return done;
 }
 

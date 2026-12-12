@@ -103,11 +103,13 @@ __device__ __forceinline__ void load(__half* dst, const __half* cells, const __h
 }
 
 /// T query rows' heads at positions p0 + t (q: [T][H][HD], FP32) over their cells into out [T][H][HD].  `window` > 0: a
-/// row sees the positions within `window` of its own.  grid (ceil(T / (rows<HD>() / G)), HKV), block kThreads,
-/// dynamic shared sizeof(Smem<HD>).
-template <int HD>
+/// row sees the positions within `window` of its own.  PICTURES: `see` holds the last position row t sees, past its own
+/// for a picture's rows (its picture's last: the chunk's own cells); else causal (a kernel of its own: the text's
+/// prompts ran 2% slower through the checks).  grid (ceil(T / (rows<HD>() / G)), HKV), block kThreads, dynamic shared
+/// sizeof(Smem<HD>).
+template <int HD, bool PICTURES>
 __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q, Src src, float* __restrict__ out,
-                                                    int T, int H, int p0, int window) {
+                                                    int T, int H, int p0, int window, const int32_t* __restrict__ see) {
     constexpr int R = rows<HD>(), NH = halves<HD>(), MT = kWarps / NH;
     extern __shared__ __align__(16) unsigned char fa_raw[];
     Smem<HD>& sm = *reinterpret_cast<Smem<HD>*>(fa_raw);
@@ -121,6 +123,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
     const int tA = t0 + rA / G, tB = t0 + rB / G;
     const bool okA = rA < TT * G && tA < T, okB = rB < TT * G && tB < T;
     const int posA = p0 + tA, posB = p0 + tB;
+    const int upA = PICTURES && okA ? see[tA] : posA, upB = PICTURES && okB ? see[tB] : posB;
     const size_t qA = okA ? ((size_t) tA * H + kvh * G + rA % G) * HD + hf * kDW : 0;
     const size_t qB = okB ? ((size_t) tB * H + kvh * G + rB % G) * HD + hf * kDW : 0;
     // the queries as A fragments: a0 (row rA, dims 16k + 2 tig, +1), a1 (row rB), a2 / a3 the same 8 dims on
@@ -138,12 +141,21 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
         qa[k][3] = h2(x3.x, x3.y);
     }
     // the cells the block's rows see: [lo, hi)
-    const int hi = p0 + min(t0 + TT, T);
+    int hi = p0 + min(t0 + TT, T);
     const int lo = window > 0 ? max(0, p0 + t0 - window + 1) : 0;
-    const int n_tiles = (hi - lo + kBc - 1) / kBc;
     // every row sees the cells [open_lo, open_hi): a tile within them needs no mask (a padding row's sums are not
     // written)
     const int open_hi = p0 + t0 + 1, open_lo = window > 0 ? hi - window : 0;
+    if constexpr (PICTURES) {   // a picture's rows see to its end
+        __shared__ int hi_s;
+        if (threadIdx.x == 0) hi_s = hi;
+        __syncthreads();
+        if (okA) atomicMax(&hi_s, upA + 1);
+        if (okB) atomicMax(&hi_s, upB + 1);
+        __syncthreads();
+        hi = hi_s;
+    }
+    const int n_tiles = (hi - lo + kBc - 1) / kBc;
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
     float o[kOTiles][4];   // n-tile n: dims 8 n .. + 7 of the warp's half, rows rA (0, 1) and rB (2, 3)
 #pragma unroll
@@ -204,8 +216,8 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int cell = base + 8 * n + 2 * tig + e;
-                const bool seeA = !masked || (okA && cell <= posA && (window == 0 || cell > posA - window));
-                const bool seeB = !masked || (okB && cell <= posB && (window == 0 || cell > posB - window));
+                const bool seeA = !masked || (okA && cell <= upA && (window == 0 || cell > posA - window));
+                const bool seeB = !masked || (okB && cell <= upB && (window == 0 || cell > posB - window));
                 s[n][e] = seeA ? s[n][e] * kLog2e : -INFINITY;
                 s[n][2 + e] = seeB ? s[n][2 + e] * kLog2e : -INFINITY;
                 xA = fmaxf(xA, s[n][e]);

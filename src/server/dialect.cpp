@@ -634,7 +634,7 @@ ChatForm::MediaTags ChatForm::media_tags() const {
     // a block form's picture block and the marker its template writes after the block's tag, no place for a video
     if (blocks_) return {blocks_->image, blocks_->image_pad, ""};
     if (hy4_) return {hy4_->image_start, hy4_->image_pad, hy4_->video_pad};
-    if (gemma4_) return {"<|image>", "<|image|>", ""};
+    if (gemma4_) return {"<|image>", "<|image|>", "", "<image|>"};
     return {"<|vision_start|>", "<|image_pad|>", "<|video_pad|>"};
 }
 

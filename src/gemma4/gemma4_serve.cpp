@@ -57,6 +57,19 @@ protected:
     }
 };
 
+namespace {
+
+/// "" where each picture's rows fit a prompt chunk (they see each other in one forward), else why not
+std::string picture_fits(const Engine& E, const lamina::program::ImageCells& ir) {
+    for (const auto& pc : ir.pictures)
+        if (pc.n > E.tmax)
+            return "a picture of " + std::to_string(pc.n) + " rows is more than a prompt chunk's " +
+                   std::to_string(E.tmax) + ": --prefill " + std::to_string(pc.n) + " or more takes it";
+    return {};
+}
+
+}   // namespace
+
 /// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids>, or with --vision GENI
 /// <max_new> [keys] <file> <ids> -> RESUME (the tokens the state already held), PP lines while the prompt is read, a T
 /// line a token, DONE; STOP ends a request at its next step, QUIT the loop.
@@ -115,6 +128,7 @@ struct Serve {
             if (!E.vision) bad = "this engine was started without --vision";
             else
                 bad = lamina::program::image_cells(r.rq.emb, r.rq.ids, {E.m->image_pad}, g.n_embd, r.rq.img_keys, r.ir);
+            if (bad.empty()) bad = picture_fits(E, r.ir);
         }
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
@@ -283,6 +297,9 @@ struct Serve {
             if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
             if (line.empty()) continue;
             if (proto::has_fields(line, proto::kGen) || proto::has_fields(line, proto::kGenI)) request(line);
+            else if (proto::has_fields(line, proto::kLend))
+                serve_print("ERR %sGemma 4's engine lends no VRAM\n", std::string(proto::kNoLoan).c_str());
+            else if (line == proto::kUnlend) serve_print("UNLENT\n");
             else if (line == proto::kQuit) in->quit();
             else
                 serve_print("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> "
@@ -375,6 +392,10 @@ int generate(Engine& E, Args& o) {
         if (const std::string ve = lamina::program::image_cells(o.emb_file, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
             !ve.empty()) {
             std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
+            return 2;
+        }
+        if (const std::string e = picture_fits(E, ir); !e.empty()) {
+            std::fprintf(stderr, "lamina: --emb: %s\n", e.c_str());
             return 2;
         }
         E.img = &ir;
