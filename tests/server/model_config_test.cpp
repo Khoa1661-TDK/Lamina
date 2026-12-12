@@ -233,18 +233,19 @@ int main() {
     CHECK(lamina::model_card_sampling("llama", false).dump() == "{}");
     CHECK(lamina::preset_name("llama", "Unsloth").empty());
     for (const char* name : {"iq3_s", "ud-q4_k_xl", "qwen4-35b-a3b-ud-q4_k_xl", "qwen36-ud-q4_k_xl",
-                             "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m", "inkling2-mini-ud-iq4_xs"}) {
+                             "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m", "inkling2-mini-ud-iq4_xs", "gemma4-qat"}) {
         const json p = lamina::preset(name);                                         // built in from examples/
         CHECK(!lamina::model_file(p).empty() && lamina::gpu_cards(p).has_value());   // "model", the "gpu" cards
         const std::vector<std::string> a = lamina::engine_args(p);
         CHECK(std::find(a.begin(), a.end(), "--native") != a.end() &&
               std::find(a.begin(), a.end(), "--gpu") != a.end());
         CHECK(p["port"].is_number_integer());
-        // its pictures: on a GPU, in VRAM borrowed from the engine, on the card the PC's choice gives it (none named),
-        // the CPU path's threads the encoder's default (none named)
+        // its pictures: on a GPU, in VRAM borrowed from the engine (Gemma 4's lends none: its own), on the card the
+        // PC's choice gives it (none named), the CPU path's threads the encoder's default (none named)
         const json v = p.value("vision", json::object());
-        CHECK(v.value("gpu", json()) == true && v.value("lend", json()) == true && !v.contains("cuda_device") &&
-              !v.contains("threads"));
+        const bool lends = std::string(name) != "gemma4-qat";
+        CHECK(v.value("gpu", json()) == true && v.contains("lend") == lends &&
+              (!lends || v.value("lend", json()) == true) && !v.contains("cuda_device") && !v.contains("threads"));
     }
 
     // the main GPU: no display first, then the most VRAM, then the lower number; compute capability 8.0 or newer

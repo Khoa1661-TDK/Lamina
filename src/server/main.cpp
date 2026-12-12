@@ -292,7 +292,9 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
     const json& dev = jget(v, "cuda_device");
     const bool named = !dev.is_null() && !(dev.is_string() && strip(dev.get<std::string>()).empty());
     if (!v.is_object() || !truthy(jget(v, "gpu"))) return;
-    const bool lend_asked = truthy(jget(v, "lend"));
+    const char* lends_none = lamina::family_facts(arch).lends_none;
+    if (*lends_none != '\0' && truthy(jget(v, "lend"))) lend_no = lends_none;
+    const bool lend_asked = truthy(jget(v, "lend")) && *lends_none == '\0';
     if (named) {
         const std::string spec(strip(dev.is_string() ? dev.get<std::string>() : py_dumps(dev)));
         if (const std::optional<int> k = lamina::core::card_number(spec)) {

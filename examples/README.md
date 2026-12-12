@@ -34,6 +34,10 @@ which takes the model file, the GPU, the draft layer, the projector and the file
   FP16: 16 KiB a token on the 12B, 20 on the 26B-A4B, 80 on the 31B; on a 24 GB card the 12B and the 26B-A4B hold
   their whole 262,144 tokens, the 31B ~55,000), `"max-context"` in `"args"` to set one. Drafts from the model's
   drafter, the smallest `mtp-*.gguf` beside the model made for it, 3 a step (`"drafts-per-step": 0`: without it).
+  Pictures through the repository's `mmproj-F16.gguf`, 280 tokens a picture as the model's processor sizes them (a
+  token a 48 x 48 px patch; `"max_tokens"` in `"vision"` up to the 1,120 the model was trained with: one over 1,024
+  needs `"prefill"` in `"args"` at least as large, a picture's rows going in one prompt chunk). The encoder keeps VRAM
+  of its own (the engine lends none): on the main GPU the 31B's context is ~15,000 tokens shorter.
 
 `lamina write-config FILE -m MODEL.gguf` writes one with the PC's own files and GPUs. `run-<model>.bat.example`
 is a launcher for each: copied to `run-<model>.bat`, it starts the example, the model's files where its paths say

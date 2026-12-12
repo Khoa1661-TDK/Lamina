@@ -12,5 +12,9 @@
     "top_p": 0.95,
     "top_k": 64
   },
-  "log": "./lamina-gemma4-qat.log"
+  "log": "./lamina-gemma4-qat.log",
+  "vision": {
+    "mmproj": "../Lamina-data/models/gemma-4-26B-A4B-it-qat/mmproj-F16.gguf",
+    "gpu": true
+  }
 }

@@ -28,9 +28,11 @@ FamilyFacts gemma4_facts(const char* served_name) {
             .preset = "gemma4-qat",
             .sampling_thinking = card,
             .sampling_plain = card,
-            .lends_main_only = "Gemma 4's engine lends on its own GPU alone",
+            .lends_main_only = "",
             .drafts = DraftSource::kAssistant,
-            .expert_tiers = false};
+            .expert_tiers = false,
+            .lends_none = "Gemma 4's engine lends no VRAM: the encoder keeps its own, taken before the engine sizes "
+                          "its context"};
 }
 
 }   // namespace
