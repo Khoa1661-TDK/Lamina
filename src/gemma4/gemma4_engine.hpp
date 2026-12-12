@@ -123,12 +123,16 @@ struct Card {
     lamina::kernels::GemmScratch gscr;
 
     // ---- the drafter (Model::drafter)
-    float *d_x = nullptr, *d_h = nullptr, *d_in = nullptr, *d_emb = nullptr, *d_hn = nullptr, *d_hnext = nullptr,
-          *d_logits = nullptr;
+    float *d_x = nullptr, *d_h = nullptr, *d_in = nullptr, *d_emb = nullptr, *d_hn = nullptr, *d_logits = nullptr;
     int32_t* d_pick = nullptr;
-    int32_t* d_pos = nullptr;    // [0] the drafts' position (the next), [1] the cell before it (the last they see)
-    int32_t* h_dpos = nullptr;   // pinned
-    float* hlast = nullptr;      // the last processed row's normed hidden (the drafter's seed)
+    int32_t* d_pos = nullptr;   // [0] the drafts' position (the next), [1] the cell before it (the last they see)
+    /// the drafter's words from and to the host: d_pos' two, the first step's token (d_pick's), a step's pick back
+    struct DraftWords {
+        int32_t pos[2];
+        int32_t tok, pick;
+    };
+    DraftWords* h_draft = nullptr;   // pinned
+    float* hlast = nullptr;          // the last processed row's normed hidden (the drafter's seed)
 
     // ---- graphs: [T] its part of a forward of T rows (decode and verify windows), the drafter's step
     cudaGraphExec_t gx[kMaxT + 1] = {};
@@ -246,7 +250,7 @@ struct Engine : Card {
     // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's
     // normed hidden `hn` of the row before it; up to n, the greedy picks
     std::vector<int32_t> draft(int32_t tok, const float* hn, int n);
-    void draft_step();   // one step: d_x's token embedding and d_h -> d_pick, d_hnext
+    void draft_step();   // one step: d_pick's token and the state d_h -> the next d_pick and d_h
     /// One drafted window after x, the token at `pos` (decided, not processed): up to n drafts, the window [x, drafts]
     /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
     /// the text before x, and the window's tokens before it) while it matches draft k, each kept one passed to `keep`

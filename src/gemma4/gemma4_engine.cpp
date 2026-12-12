@@ -18,6 +18,8 @@ namespace lamina::gemma4 {
 using lamina::core::dalloc;
 using lamina::core::dzero;
 
+namespace {
+
 /// Every matrix of the model on MMQ: its format covered and its rows within the card's tiles (else a prompt chunk's
 /// products stay on the MMVQ, in pieces of kMaxT rows)
 bool mmq_takes(const Model& m) {
@@ -36,8 +38,6 @@ bool mmq_takes(const Model& m) {
     }
     return true;
 }
-
-namespace {
 
 /// A matrix of the model's or the drafter's is F16 or BF16
 bool has_float_matrix(const Model& m) {
@@ -266,10 +266,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         pos0 = tok_pos;
         tok = tok_pos + 1;
         CK(lamina::core::hmalloc(&hpin, ((size_t) tmax + 1) * 4, cudaHostAllocDefault));
-        if (use_mmq && g.moe()) {
-            CK(cudaDeviceSynchronize());   // (ident's memset, on the legacy stream, before the iota on st)
-            MMQ::iota(ident, ident_rows, st);
-        }
+        if (use_mmq && g.moe()) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s%s\n", tmax,
@@ -332,7 +329,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         d_logits = dzero<float>((size_t) D.g.n_vocab);
         d_pick = dzero<int32_t>(1);
         d_pos = dzero<int32_t>(2);
-        CK(lamina::core::hmalloc(&h_dpos, 4 * sizeof(int32_t), cudaHostAllocDefault));
+        CK(lamina::core::hmalloc(&h_draft, sizeof(DraftWords), cudaHostAllocDefault));
     }
     each_card([&](int) {
         const size_t fr = free_vram();
@@ -427,12 +424,12 @@ int32_t Engine::pick_next(const lamina::kernels::SamplerParams& sp, int r, const
 std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
     std::vector<int32_t> out;
     if (!m->drafter.on || n <= 0 || pos <= 0) return out;
-    CK(cudaStreamSynchronize(st));   // (h_dpos' last copy read)
-    h_dpos[0] = (int32_t) pos;
-    h_dpos[1] = (int32_t) pos - 1;
-    h_dpos[2] = tok_x;
-    CK(cudaMemcpyAsync(d_pos, h_dpos, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_pick, h_dpos + 2, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CK(cudaStreamSynchronize(st));   // (h_draft's last copy read)
+    h_draft->pos[0] = (int32_t) pos;
+    h_draft->pos[1] = (int32_t) pos - 1;
+    h_draft->tok = tok_x;
+    CK(cudaMemcpyAsync(d_pos, h_draft->pos, sizeof(h_draft->pos), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(d_pick, &h_draft->tok, sizeof(int32_t), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_h, hn, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
     for (int i = 0; i < n; ++i) {
         if (use_graphs) {
@@ -441,10 +438,9 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
         } else {
             draft_step();
         }
-        int32_t t = -1;
-        CK(cudaMemcpyAsync(&h_dpos[3], d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(&h_draft->pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        t = h_dpos[3];
+        const int32_t t = h_draft->pick;
         if (t < 0) break;
         out.push_back(t);
     }
