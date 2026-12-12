@@ -7,6 +7,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/gemma4/chat_tags.hpp"
 #include "lamina/program/gpu_cards.hpp"
 
 #include <algorithm>
@@ -440,8 +441,8 @@ int run_engine(int argc, char** argv, bool check_only) {
     E.use_graphs = o.graphs;
     E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
-        std::fprintf(stderr,
-                     "lamina: the model's vocabulary has no <|image|> token, so --vision has no cells to fill\n");
+        std::fprintf(stderr, "lamina: the model's vocabulary has no %.*s token, so --vision has no cells to fill\n",
+                     (int) kImagePad.size(), kImagePad.data());
         return 2;
     }
     E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill, o.prefill_max, reserve);

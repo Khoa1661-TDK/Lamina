@@ -1201,7 +1201,8 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                                  src/server/sha256.cpp src/server/structured.cpp src/server/py_value.cpp
                                  src/server/py_json.cpp src/server/py_re.cpp src/server/py_url.cpp
                                  src/server/jsonschema.cpp)
-  target_include_directories(lamina_text PUBLIC src/server)
+  # (include: the chat tags it shares with an engine path, lamina/gemma4/chat_tags.hpp)
+  target_include_directories(lamina_text PUBLIC src/server include)
   target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base)
   add_executable(lamina-check src/server/check.cpp)
   target_link_libraries(lamina-check PRIVATE lamina_text)

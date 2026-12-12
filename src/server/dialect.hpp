@@ -11,6 +11,7 @@
 
 #include "json.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,11 +113,27 @@ private:
         kAfterValue,
         kCallEnd
     };
+    // a whole tag, by the state it arrives in
     void tag(std::string_view t, std::string& out);
+    void text_tag(std::string_view t, std::string& out);
+    void chan_head_tag(std::string_view t, std::string& out);
+    void thought_tag(std::string_view t, std::string& out);
+    void call_tag(std::string_view t, std::string& out);
+    void nested_tag(std::string_view t, std::string& out);
+    // a character of other text, by the state it arrives in
     void ch(char c, std::string& out);
     void chan_head(char c, std::string& out);
+    void key(char c, std::string& out);
+    void value_start(char c, std::string& out);
+    void scalar(char c, std::string& out);
+    bool close_value(char c, std::string& out);
     void nested(char c, std::string& out);
+    // the steps they share
+    void no_thought(std::string& out);
+    void open_channel(bool first);
+    void channel_as_text(std::string& out);
     void open_call(std::string& out);
+    void open_nested(char c, std::string& out);
     void end_call(std::string& out, bool in_param);
     St st_;
     bool swallow_ = false;   // the channel opening is the reply's first: the parser reads reasoning already
@@ -136,14 +153,15 @@ json gemma4_kwargs(const json& kwargs);
 /// the server writes into a prompt or reads from a reply in the model's form goes through it. Read once with the
 /// template (Tokenizer); a Qwen form's flavor and effort levels by renders of it.
 class ChatForm {
+    enum class Kind { kQwen, kHy4, kBlocks, kGemma4 };
+
 public:
-    /// a template's form: Hy4-flash's tags, else a block form's, else Qwen's (its flavor, the levels its template
-    /// refuses)
+    /// a template's form: Hy4-flash's tags, else a block form's, else Gemma 4's, else Qwen's (its flavor, the levels
+    /// its template refuses)
     static ChatForm of_template(std::string_view source);
-    const Hy4Tags* hy4() const { return hy4_ ? &*hy4_ : nullptr; }
-    const BlockTags* blocks() const { return blocks_ ? &*blocks_ : nullptr; }
-    bool gemma4() const { return gemma4_; }
-    bool qwen() const { return !hy4_ && !blocks_ && !gemma4_; }
+    const BlockTags* blocks() const { return kind_ == Kind::kBlocks ? &blocks_ : nullptr; }
+    bool gemma4() const { return kind_ == Kind::kGemma4; }
+    bool qwen() const { return kind_ == Kind::kQwen; }
     /// the texts of the tokens a reply ends with (besides the file's end ids)
     std::vector<std::string_view> stop_texts() const;
     /// Qwen's form in its compact flavor (Qwen4's): "<think>" + the reasoning + "</think>" + the answer, no line breaks
@@ -187,17 +205,31 @@ public:
         std::string piece(std::string_view s);
 
     private:
+        Kind kind_;
         const BlockTags* blocks_;
-        std::optional<TagTranslator> tr_;
-        std::optional<Gemma4Translator> g4_;
+        std::optional<TagTranslator> hy4_;
+        std::optional<Gemma4Translator> gemma4_;
     };
 
 private:
-    std::optional<Hy4Tags> hy4_;
-    std::optional<BlockTags> blocks_;
-    bool gemma4_ = false;
-    bool compact_ = false;
+    Kind kind_ = Kind::kQwen;
+    Hy4Tags hy4_;                        ///< Hy4-flash's form's tags
+    BlockTags blocks_;                   ///< a block form's tags
+    bool compact_ = false;               ///< Qwen's form in its compact flavor
     std::vector<std::string> refused_;   ///< Qwen's effort levels the template refuses (Qwen4's: medium)
 };
+
+/// a prompt's media tokens: ChatForm::MediaTags' tags as their ids (-1: the form has none), a pad's text as plain
+/// text's ids (a message's literal pad)
+struct MediaTokens {
+    int32_t start = -1, pad = -1, video_pad = -1, end = -1;
+    std::vector<int32_t> pad_text, video_pad_text;
+};
+/// The prompt's ids with each medium's pad (one a picture or a video group) as its rows (`rows`: their counts, in
+/// prompt order), the pad repeated a row, between the start and the end where the form has an end. Only the pads the
+/// template and ChatForm::video_text write are media (right after the start, or every pad of a form with an end);
+/// another one, a message's text, becomes its text. RequestError where the pads and the rows do not match.
+std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const MediaTokens& media,
+                                       const std::vector<int64_t>& rows);
 
 }   // namespace lamina

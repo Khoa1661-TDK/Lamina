@@ -1,5 +1,6 @@
 #include "frontend.hpp"
 
+#include "lamina/gemma4/chat_tags.hpp"
 #include "log.hpp"
 
 #include "jinja/lexer.h"
@@ -137,6 +138,28 @@ std::string run_template(const jinja::program& prog, const std::string& source, 
     const jinja::value results = rt.execute(prog);
     return jinja::runtime::gather_string_parts(results)->as_string().str();
 }
+
+/// tools in OpenAI's shape: a bare tool as {"type": "function", "function": tool}
+json function_tools(const json& tools) {
+    if (!tools.is_array()) return tools;
+    json out = json::array();
+    for (const auto& t : tools)
+        out.push_back(t.is_object() && !t.contains("function") ? json{{"type", "function"}, {"function", t}} : t);
+    return out;
+}
+
+/// Gemma 4's template run as llama.cpp runs it: it reads each tool's "function" and the bos_token llama.cpp gives
+/// every template; a render that ends a turn with a generation prompt asked gets the model's turn (llama.cpp's gemma4
+/// parser's fix-up)
+std::string run_gemma4_template(const jinja::program& prog, const std::string& source, const json& messages,
+                                const json& tools, bool add_generation_prompt, const json& kwargs) {
+    json kw = kwargs.is_object() ? kwargs : json::object();
+    if (!kw.contains("bos_token")) kw["bos_token"] = std::string(gemma4::kBos);
+    std::string out = run_template(prog, source, messages, function_tools(tools), add_generation_prompt, kw);
+    if (add_generation_prompt && ends_with(out, std::string(gemma4::kTurnClose) + "\n"))
+        out += std::string(gemma4::kTurnOpen) + "model\n";
+    return out;
+}
 }   // namespace
 
 std::optional<std::string> probe_generation_prompt(std::string_view source, const json& kwargs) {
@@ -166,20 +189,7 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
     }
     try {
         if (!form_.gemma4()) return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
-        // Gemma 4's template reads each tool's "function" and the bos_token llama.cpp gives every template; a render
-        // that ends a turn with a generation prompt asked gets the model's turn (llama.cpp's gemma4 parser's fix-up)
-        json wrapped = tools;
-        if (tools.is_array()) {
-            wrapped = json::array();
-            for (const auto& t : tools)
-                wrapped.push_back(t.is_object() && !t.contains("function") ? json{{"type", "function"}, {"function", t}}
-                                                                           : t);
-        }
-        json kw = kwargs.is_object() ? kwargs : json::object();
-        if (!kw.contains("bos_token")) kw["bos_token"] = std::string(kGemma4Bos);
-        std::string out = run_template(*prog_, source_, msgs, wrapped, add_generation_prompt, kw);
-        if (add_generation_prompt && ends_with(out, kGemma4TurnEnd)) out += kGemma4ModelTurn;
-        return out;
+        return run_gemma4_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
     } catch (const std::exception& e) {
         // the template refused the request (raise_exception, e.g. "No messages provided."): a 400 with its message;
         // any other error is the template's own (the server's 500)

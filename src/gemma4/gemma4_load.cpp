@@ -12,6 +12,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/gemma4/chat_tags.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -222,8 +223,8 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
 std::vector<int32_t> end_ids(const lamina::GgufFile& f) {
     std::set<int32_t> ids;
     for (const int64_t id : f.end_ids()) ids.insert((int32_t) id);
-    for (const char* text : {"<eos>", "<turn|>", "<|tool_response>"})
-        if (const int64_t id = f.token_id(text); id >= 0) ids.insert((int32_t) id);
+    for (const std::string_view text : kReplyEnds)
+        if (const int64_t id = f.token_id(std::string(text)); id >= 0) ids.insert((int32_t) id);
     return {ids.begin(), ids.end()};
 }
 
@@ -299,7 +300,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     }
     CK(cudaSetDevice(m.stage_dev.back()));
     m.end_ids = end_ids(gm.meta());
-    m.image_pad = (int32_t) gm.meta().token_id("<|image|>");
+    m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
     m.gib = (double) L.bytes / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), m.gib, S > 1 ? "s" : "",
                  ms_since(t0) / 1000.0);

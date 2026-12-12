@@ -1,6 +1,7 @@
 // src/server/dialect.cpp - Hy4-flash's, Inkling 2's and Gemma 4's chat forms against Qwen's, ChatForm (dialect.hpp).
 #include "dialect.hpp"
 #include "frontend.hpp"
+#include "lamina/gemma4/chat_tags.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,6 +14,36 @@ const std::string kQwenCallOpen = std::string(kCallStart) + "\n" + std::string(k
 const std::string kQwenThinkClose = std::string(kThinkEnd) + "\n\n";
 // Qwen's effort levels, lowest first (effort_kwargs')
 const char* const kQwenEfforts[] = {"low", "medium", "high", "xhigh"};
+// Qwen's vision tags: a picture's start and its pad, a video group's pad, their end; a video group as its processor
+// writes it
+const std::string kQwenVisionStart = "<|vision_start|>", kQwenImagePad = "<|image_pad|>",
+                  kQwenVideoPad = "<|video_pad|>", kQwenVisionEnd = "<|vision_end|>";
+const std::string kQwenVideoGroup = kQwenVisionStart + kQwenVideoPad + kQwenVisionEnd;
+
+/// a named call's opening "<tool_call>\n<function=NAME>\n" in the server's Qwen-form text
+struct CallOpening {
+    std::string name;
+    size_t end;   ///< where the opening ends
+};
+/// the named call's opening at `at` in `s`, or nullopt where none starts there
+std::optional<CallOpening> call_opening_at(std::string_view s, size_t at) {
+    if (s.compare(at, kQwenCallOpen.size(), kQwenCallOpen) != 0) return std::nullopt;
+    const size_t name = at + kQwenCallOpen.size(), gt = s.find(">\n", name);
+    if (gt != std::string_view::npos && s.find('<', name) > gt)
+        return CallOpening{std::string(s.substr(name, gt - name)), gt + 2};
+    return std::nullopt;
+}
+
+/// the line breaks Qwen's form has before its tags, which another form's text does not
+void drop_trailing_newlines(std::string& out) {
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+}
+
+/// whether a request's template kwargs turn thinking off (enable_thinking false)
+bool thinking_off(const json& kwargs) {
+    const json& et = jget(kwargs, "enable_thinking");
+    return et.is_boolean() && !et.get<bool>();
+}
 }   // namespace
 
 std::optional<Hy4Tags> Hy4Tags::from_template(std::string_view src) {
@@ -98,17 +129,11 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
         for (size_t at = 0; (at = out.find(from, at)) != std::string::npos; at += to.size())
             out.replace(at, from.size(), to);
     };
-    // a named call's opening "<tool_call>\n<function=NAME>\n": Hy4's call opening and the name
-    const std::string_view fs = kQwenCallOpen;
-    for (size_t at = 0; (at = out.find(fs, at)) != std::string::npos;) {
-        size_t end = at + fs.size();
-        const size_t gt = out.find(">\n", end);
-        std::string name;
-        if (gt != std::string::npos && out.find('<', end) > gt) {
-            name = out.substr(end, gt - end);
-            end = gt + 2;
-        }
-        const std::string to = t.calls_open + t.call_open + name;
+    // a call's opening: Hy4's call opening and the name (a malformed one's: Hy4's opening alone)
+    for (size_t at = 0; (at = out.find(kQwenCallOpen, at)) != std::string::npos;) {
+        const std::optional<CallOpening> call = call_opening_at(out, at);
+        const size_t end = call ? call->end : at + kQwenCallOpen.size();
+        const std::string to = t.calls_open + t.call_open + (call ? call->name : std::string());
         out.replace(at, end - at, to);
         at += to.size();
     }
@@ -119,10 +144,8 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
 
 json hy4_kwargs(const json& kwargs) {
     json out = kwargs.is_object() ? kwargs : json::object();
-    const json& et = jget(out, "enable_thinking");
-    const bool off = et.is_boolean() && !et.get<bool>();
-    if (out.is_object() && out.contains("enable_thinking")) out.erase("enable_thinking");
-    if (off) {
+    out.erase("enable_thinking");
+    if (thinking_off(kwargs)) {
         out["reasoning_effort"] = "no_think";
         return out;
     }
@@ -183,42 +206,34 @@ std::string blocks_control(std::string_view s, const BlockTags& t) {
 
 std::string qwen_to_blocks(std::string_view s, const BlockTags& t, bool in_block) {
     std::string out;
-    const std::string_view think = kThinkEnd, call = kQwenCallOpen;
-    auto drop_newlines = [&] {   // the newlines Qwen's form has around its tags are not this form's
-        while (!out.empty() && out.back() == '\n') out.pop_back();
-    };
+    const std::string_view think = kThinkEnd;
     for (size_t i = 0; i < s.size();) {
         if (s.compare(i, think.size(), think) == 0) {
-            drop_newlines();
+            drop_trailing_newlines(out);
             if (in_block) out += t.end;
             in_block = false;
             i += think.size();
             while (i < s.size() && s[i] == '\n') ++i;
             continue;
         }
-        if (s.compare(i, call.size(), call) == 0) {
-            const size_t name = i + call.size(), gt = s.find(">\n", name);
-            if (gt != std::string_view::npos && s.find('<', name) > gt) {
-                drop_newlines();
-                if (in_block) out += t.end;
-                out += t.model + std::string(s.substr(name, gt - name)) + t.call;
-                in_block = true;
-                i = gt + 2;
-                continue;
-            }
+        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
+            drop_trailing_newlines(out);
+            if (in_block) out += t.end;
+            out += t.model + call->name + t.call;
+            in_block = true;
+            i = call->end;
+            continue;
         }
         out.push_back(s[i++]);
     }
-    if (!in_block) drop_newlines();   // text outside a block is no part of the form
+    if (!in_block) drop_trailing_newlines(out);   // text outside a block is no part of the form
     return out;
 }
 
 json block_kwargs(const json& kwargs) {
     json out = kwargs.is_object() ? kwargs : json::object();
-    const json& et = jget(out, "enable_thinking");
-    const bool off = et.is_boolean() && !et.get<bool>();
-    if (out.contains("enable_thinking")) out.erase("enable_thinking");
-    if (off) {
+    out.erase("enable_thinking");
+    if (thinking_off(kwargs)) {
         out["reasoning_effort"] = "none";
         return out;
     }
@@ -230,13 +245,13 @@ json block_kwargs(const json& kwargs) {
 
 // ---- Gemma 4's form
 namespace {
-constexpr std::string_view kG4ChanOpen = "<|channel>", kG4ChanClose = "<channel|>", kG4CallOpen = "<|tool_call>",
-                           kG4CallClose = "<tool_call|>", kG4Quote = "<|\"|>", kG4TurnOpen = "<|turn>",
-                           kG4TurnClose = "<turn|>", kG4RespOpen = "<|tool_response>",
-                           kG4RespClose = "<tool_response|>", kG4Thought = "thought",
-                           kG4CallName = "call:", kG4Eos = "<eos>";
-constexpr std::string_view kG4Tags[] = {kG4ChanOpen, kG4ChanClose, kG4CallOpen, kG4CallClose, kG4Quote,
-                                        kG4TurnOpen, kG4TurnClose, kG4RespOpen, kG4RespClose};
+namespace g4 = gemma4;
+// the tags Gemma4Translator reads as whole tokens in a text
+constexpr std::string_view kG4Tags[] = {g4::kChannelOpen, g4::kChannelClose, g4::kCallOpen,
+                                        g4::kCallClose,   g4::kQuote,        g4::kTurnOpen,
+                                        g4::kTurnClose,   g4::kResponseOpen, g4::kResponseClose};
+// a call's opening up to its name: "<|tool_call>call:"
+const std::string kG4CallHead = std::string(g4::kCallOpen) + std::string(g4::kCallName);
 const std::string kQwenParamClose = "\n</parameter>\n";
 const std::string kQwenCallClose = std::string(kFuncEnd) + "\n" + std::string(kCallEnd);
 
@@ -264,11 +279,11 @@ void json_char(char c, std::string& out) {
 
 Gemma4Translator::Start Gemma4Translator::start_of(std::string_view end, bool thinking) {
     // a forced call's opening "<|tool_call>call:NAME{" ends the prompt: the reply starts at its first key
-    if (const size_t call = end.rfind(kG4CallOpen); call != std::string_view::npos && !end.empty() &&
-                                                    end.back() == '{' &&
-                                                    end.find(kG4CallClose, call) == std::string_view::npos)
+    if (const size_t call = end.rfind(g4::kCallOpen); call != std::string_view::npos && !end.empty() &&
+                                                      end.back() == '{' &&
+                                                      end.find(g4::kCallClose, call) == std::string_view::npos)
         return Start::kCallKey;
-    if (ends_with(end, std::string(kG4ChanOpen) + std::string(kG4Thought) + "\n")) return Start::kThought;
+    if (ends_with(end, std::string(g4::kChannelOpen) + std::string(g4::kThought) + "\n")) return Start::kThought;
     return thinking ? Start::kMayOpen : Start::kText;
 }
 
@@ -313,103 +328,128 @@ void Gemma4Translator::end_call(std::string& out, bool in_param) {
 void Gemma4Translator::open_call(std::string& out) {
     // its head "call:NAME", read up to the arguments' brace
     std::string_view name = strip(buf_);
-    if (starts_with(name, kG4CallName)) name.remove_prefix(kG4CallName.size());
+    if (starts_with(name, g4::kCallName)) name.remove_prefix(g4::kCallName.size());
     out += kQwenCallOpen + std::string(strip(name)) + ">\n";
     buf_.clear();
 }
 
+/// no thought where one may open: the reasoning is empty
+void Gemma4Translator::no_thought(std::string& out) {
+    out += kQwenThinkClose;
+    st_ = St::kText;
+}
+
+/// a channel's name follows; `first`: the reply's first channel, whose thought is the reasoning the parser reads
+void Gemma4Translator::open_channel(bool first) {
+    st_ = St::kChanHead;
+    buf_.clear();
+    swallow_ = first;
+}
+
+/// a channel no thought's: its tag dropped, its name so far read as it would be without it
+void Gemma4Translator::channel_as_text(std::string& out) {
+    const std::string held = std::exchange(buf_, {});
+    st_ = std::exchange(swallow_, false) ? St::kMayOpen : St::kText;
+    for (const char c : held) ch(c, out);
+}
+
 void Gemma4Translator::tag(std::string_view t, std::string& out) {
     switch (st_) {
+        case St::kText: text_tag(t, out); return;
         case St::kMayOpen:
-            if (t == kG4ChanOpen) {
-                st_ = St::kChanHead;
-                buf_.clear();
-                swallow_ = true;
+            if (t == g4::kChannelOpen) {
+                open_channel(true);
                 return;
             }
-            out += kQwenThinkClose;   // no thought: the reasoning is empty
-            st_ = St::kText;
-            break;
-        case St::kChanHead: {
-            // a tag right after the channel's name: an empty thought, else a channel no thought's, its tag dropped
-            const std::string held = std::exchange(buf_, {});
-            const bool first = std::exchange(swallow_, false);
-            if (held == kG4Thought && t == kG4ChanClose) {
-                if (first) out += kQwenThinkClose;
-                st_ = St::kText;
-                return;
-            }
-            st_ = first ? St::kMayOpen : St::kText;
-            for (const char c : held) ch(c, out);
-            tag(t, out);
+            no_thought(out);
+            text_tag(t, out);
             return;
-        }
-        case St::kThought:
-            if (t == kG4ChanClose || t == kG4CallOpen) {   // (a call ends the thought too)
-                out += kQwenThinkClose;
-                st_ = St::kText;
-                if (t == kG4CallOpen) tag(t, out);
-            } else if (t != kG4ChanOpen) {
-                out += t;
-            }
-            return;
+        case St::kChanHead: chan_head_tag(t, out); return;
+        case St::kThought: thought_tag(t, out); return;
         case St::kDropChan:
-            if (t == kG4ChanClose) st_ = St::kText;
+            if (t == g4::kChannelClose) st_ = St::kText;
             return;
+        case St::kNested: nested_tag(t, out); return;
         case St::kCallHead:
-            if (t == kG4CallClose) {
-                open_call(out);
-                end_call(out, false);
-            }
-            return;
         case St::kKey:
-        case St::kCallEnd:
-            if (t == kG4CallClose) end_call(out, false);
-            return;
         case St::kValue:
-            if (t == kG4Quote) st_ = St::kStr;
-            else if (t == kG4CallClose) end_call(out, true);
-            return;
         case St::kStr:
-            if (t == kG4Quote) st_ = St::kAfterValue;
-            else out += t;   // a tag's text inside the string
-            return;
         case St::kScalar:
         case St::kAfterValue:
-            if (t == kG4CallClose) end_call(out, true);
-            return;
-        case St::kNested:
-            if (t == kG4Quote && nkey_) {
-                nquote_ = !nquote_;
-                nkey_quoted_ = true;
-            } else if (nkey_ && nquote_) {
-                buf_ += t;   // a tag's text inside a quoted key
-            } else if (t == kG4Quote) {
-                out += '"';
-                nstr_ = !nstr_;
-            } else if (nstr_) {
-                for (const char c : t) json_char(c, out);
-            } else if (t == kG4CallClose) {
-                end_call(out, true);
-            }
-            return;
-        case St::kText: break;
+        case St::kCallEnd: call_tag(t, out); return;
     }
-    if (t == kG4ChanOpen) {
-        st_ = St::kChanHead;
-        buf_.clear();
-        swallow_ = false;
-    } else if (t == kG4CallOpen) {
+}
+
+/// a tag in the answer: a channel's or a call's opening; another tag (a turn's, a tool response's, a quote) its text,
+/// a stray channel close dropped
+void Gemma4Translator::text_tag(std::string_view t, std::string& out) {
+    if (t == g4::kChannelOpen) {
+        open_channel(false);
+    } else if (t == g4::kCallOpen) {
         st_ = St::kCallHead;
         buf_.clear();
-    } else if (t != kG4ChanClose) {   // (a stray close is dropped)
-        out += t;                     // a turn's or a tool response's tags, a quote: their text
+    } else if (t != g4::kChannelClose) {
+        out += t;
+    }
+}
+
+/// a tag right after a channel's name: an empty thought, else the channel no thought's
+void Gemma4Translator::chan_head_tag(std::string_view t, std::string& out) {
+    if (buf_ == g4::kThought && t == g4::kChannelClose) {
+        buf_.clear();
+        if (std::exchange(swallow_, false)) out += kQwenThinkClose;
+        st_ = St::kText;
+        return;
+    }
+    channel_as_text(out);
+    tag(t, out);
+}
+
+/// a tag inside a thought: its close or a call ends it; another tag its text, a channel's opening dropped
+void Gemma4Translator::thought_tag(std::string_view t, std::string& out) {
+    if (t == g4::kChannelClose || t == g4::kCallOpen) {
+        out += kQwenThinkClose;
+        st_ = St::kText;
+        if (t == g4::kCallOpen) tag(t, out);
+    } else if (t != g4::kChannelOpen) {
+        out += t;
+    }
+}
+
+/// a tag in a call outside a nested value: a string's quotes, the call's close; inside a string its text, elsewhere
+/// another tag dropped
+void Gemma4Translator::call_tag(std::string_view t, std::string& out) {
+    if (st_ == St::kStr) {
+        if (t == g4::kQuote) st_ = St::kAfterValue;
+        else out += t;
+    } else if (st_ == St::kValue && t == g4::kQuote) {
+        st_ = St::kStr;
+    } else if (t == g4::kCallClose) {
+        if (st_ == St::kCallHead) open_call(out);   // a head closed without its brace: a call without arguments
+        end_call(out, st_ == St::kValue || st_ == St::kScalar || st_ == St::kAfterValue);
+    }
+}
+
+/// a tag inside a nested value: a quote opens or closes a key or a string; inside them another tag is their text
+void Gemma4Translator::nested_tag(std::string_view t, std::string& out) {
+    if (t == g4::kQuote && nkey_) {
+        nquote_ = !nquote_;
+        nkey_quoted_ = true;
+    } else if (nkey_ && nquote_) {
+        buf_ += t;
+    } else if (t == g4::kQuote) {
+        out += '"';
+        nstr_ = !nstr_;
+    } else if (nstr_) {
+        for (const char c : t) json_char(c, out);
+    } else if (t == g4::kCallClose) {
+        end_call(out, true);
     }
 }
 
 void Gemma4Translator::chan_head(char c, std::string& out) {
     buf_ += c;
-    const std::string_view th = kG4Thought;
+    const std::string_view th = g4::kThought;
     if (buf_.size() <= th.size() && th.compare(0, buf_.size(), buf_) == 0) return;   // "thought" so far
     if (buf_.size() == th.size() + 1 && starts_with(buf_, th) && is_space(c)) {
         // a thought: the reply's first is the reasoning the parser reads already; one after the answer began is
@@ -418,10 +458,13 @@ void Gemma4Translator::chan_head(char c, std::string& out) {
         st_ = std::exchange(swallow_, false) ? St::kThought : St::kDropChan;
         return;
     }
-    // no thought's channel: its tag dropped, its text read as it would be without it
-    const std::string held = std::exchange(buf_, {});
-    st_ = std::exchange(swallow_, false) ? St::kMayOpen : St::kText;
-    for (const char h : held) ch(h, out);
+    channel_as_text(out);
+}
+
+void Gemma4Translator::open_nested(char c, std::string& out) {
+    stack_ += c;
+    nkey_ = c == '{';   // a dict's key comes first
+    out += c;
 }
 
 void Gemma4Translator::nested(char c, std::string& out) {
@@ -454,11 +497,7 @@ void Gemma4Translator::nested(char c, std::string& out) {
     }
     switch (c) {
         case '{':
-        case '[':
-            stack_ += c;
-            nkey_ = c == '{';
-            out += c;
-            return;
+        case '[': open_nested(c, out); return;
         case '}':
         case ']': close(); return;
         case ',':
@@ -470,86 +509,86 @@ void Gemma4Translator::nested(char c, std::string& out) {
     }
 }
 
+/// a top-level key's character, up to its colon; '}' before one: the arguments end
+void Gemma4Translator::key(char c, std::string& out) {
+    if (buf_.empty() && (is_space(c) || c == ',')) return;
+    if (buf_.empty() && c == '}') {
+        st_ = St::kCallEnd;
+    } else if (c != ':') {
+        buf_ += c;
+    } else {
+        out += std::string(kParamStart) + std::string(strip(buf_)) + ">\n";
+        buf_.clear();
+        st_ = St::kValue;
+    }
+}
+
+/// a top-level value's first character: a nested value's bracket, else a scalar's (a string opens with a quote tag)
+void Gemma4Translator::value_start(char c, std::string& out) {
+    if (is_space(c)) return;
+    if (c == '{' || c == '[') {
+        st_ = St::kNested;
+        open_nested(c, out);
+        return;
+    }
+    st_ = St::kScalar;
+    scalar(c, out);
+}
+
+/// a number's, a boolean's or null's character, up to the value's end
+void Gemma4Translator::scalar(char c, std::string& out) {
+    if (!close_value(c, out) && !is_space(c)) out += c;
+}
+
+/// whether `c` ends a top-level value, its parameter closed: ',' (a key follows) or '}' (the arguments end)
+bool Gemma4Translator::close_value(char c, std::string& out) {
+    if (c != ',' && c != '}') return false;
+    out += kQwenParamClose;
+    st_ = c == ',' ? St::kKey : St::kCallEnd;
+    return true;
+}
+
 void Gemma4Translator::ch(char c, std::string& out) {
     switch (st_) {
         case St::kText:
         case St::kThought:
         case St::kStr: out += c; return;
         case St::kMayOpen:
-            out += kQwenThinkClose;   // no thought: the reasoning is empty
-            st_ = St::kText;
+            no_thought(out);
             out += c;
             return;
         case St::kChanHead: chan_head(c, out); return;
         case St::kDropChan:
         case St::kCallEnd: return;
         case St::kCallHead:
-            if (c != '{') {
-                buf_ += c;
-                return;
-            }
-            open_call(out);
-            st_ = St::kKey;
-            return;
-        case St::kKey:
-            if (buf_.empty() && (is_space(c) || c == ',')) return;
-            if (buf_.empty() && c == '}') {
-                st_ = St::kCallEnd;
-            } else if (c != ':') {
-                buf_ += c;
+            if (c == '{') {
+                open_call(out);
+                st_ = St::kKey;
             } else {
-                out += std::string(kParamStart) + std::string(strip(buf_)) + ">\n";
-                buf_.clear();
-                st_ = St::kValue;
+                buf_ += c;
             }
             return;
-        case St::kValue:
-            if (is_space(c)) return;
-            if (c == '{' || c == '[') {
-                st_ = St::kNested;
-                stack_.assign(1, c);
-                nkey_ = c == '{';
-                out += c;
-                return;
-            }
-            st_ = St::kScalar;
-            [[fallthrough]];
-        case St::kScalar:
-            if (c == ',' || c == '}') {
-                out += kQwenParamClose;
-                st_ = c == ',' ? St::kKey : St::kCallEnd;
-            } else if (!is_space(c)) {
-                out += c;
-            }
-            return;
-        case St::kAfterValue:
-            if (c == ',' || c == '}') {
-                out += kQwenParamClose;
-                st_ = c == ',' ? St::kKey : St::kCallEnd;
-            }
-            return;
+        case St::kKey: key(c, out); return;
+        case St::kValue: value_start(c, out); return;
+        case St::kScalar: scalar(c, out); return;
+        case St::kAfterValue: close_value(c, out); return;
         case St::kNested: nested(c, out); return;
     }
 }
 
 std::string qwen_to_gemma4(std::string_view s) {
     std::string out;
-    const std::string_view call = kQwenCallOpen;
     for (size_t i = 0; i < s.size();) {
-        if (s.compare(i, call.size(), call) == 0) {   // a named call's opening "<tool_call>\n<function=NAME>\n"
-            const size_t name = i + call.size(), gt = s.find(">\n", name);
-            if (gt != std::string_view::npos && s.find('<', name) > gt) {
-                while (!out.empty() && out.back() == '\n') out.pop_back();   // (the blank line Qwen's form has)
-                out +=
-                    std::string(kG4CallOpen) + std::string(kG4CallName) + std::string(s.substr(name, gt - name)) + "{";
-                i = gt + 2;
-                continue;
-            }
+        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
+            drop_trailing_newlines(out);   // (the blank line Qwen's form has)
+            out += kG4CallHead + call->name + "{";
+            i = call->end;
+            continue;
         }
         if (s.compare(i, kThinkEnd.size(), kThinkEnd) == 0) {   // the close of thinking, "\n<channel|>" as the
                                                                 // template writes it
             if (out.empty() || out.back() != '\n') out += '\n';
-            out += kG4ChanClose;
+            out += g4::kChannelClose;
             i += kThinkEnd.size();
             while (i < s.size() && s[i] == '\n') ++i;
             continue;
@@ -561,63 +600,31 @@ std::string qwen_to_gemma4(std::string_view s) {
 
 json gemma4_kwargs(const json& kwargs) {
     json out = kwargs.is_object() ? kwargs : json::object();
-    const json& et = jget(out, "enable_thinking");
-    const bool off = et.is_boolean() && !et.get<bool>();
-    if (out.contains("reasoning_effort")) out.erase("reasoning_effort");
-    out["enable_thinking"] = !off;
+    out.erase("reasoning_effort");
+    out["enable_thinking"] = !thinking_off(kwargs);
     return out;
 }
 
 // ---- the template's form
-ChatForm ChatForm::of_template(std::string_view source) {
-    ChatForm f;
-    f.hy4_ = Hy4Tags::from_template(source);
-    if (!f.hy4_) f.blocks_ = BlockTags::from_template(source);
-    if (!f.hy4_ && !f.blocks_) f.gemma4_ = source.find(std::string(kG4CallOpen) + "call:") != std::string_view::npos;
-    if (f.qwen()) {
-        const std::optional<std::string> off = probe_generation_prompt(source, {{"enable_thinking", false}});
-        f.compact_ = off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd));
-        for (const char* level : kQwenEfforts)
-            if (!probe_generation_prompt(source, {{"reasoning_effort", level}})) f.refused_.emplace_back(level);
-        if (f.refused_.size() == std::size(kQwenEfforts)) f.refused_.clear();   // it renders none: as it is
-    }
-    return f;
-}
+namespace {
+/// a Gemma 4 template: it writes a call's opening
+bool is_gemma4_template(std::string_view source) { return source.find(kG4CallHead) != std::string_view::npos; }
 
-std::string ChatForm::to_model(std::string_view text, bool in_block) const {
-    if (blocks_) return qwen_to_blocks(text, *blocks_, in_block);
-    if (hy4_) return qwen_to_hy4(text, *hy4_);
-    if (gemma4_) return qwen_to_gemma4(text);
+/// Qwen's form's text in its compact flavor: the close of thinking "\n</think>\n\n" as "</think>" alone
+std::string compact_think_close(std::string_view text) {
     std::string out(text);
-    if (!compact_) return out;
-    const std::string close = "\n" + kQwenThinkClose;   // the close of thinking: "\n</think>\n\n"
+    const std::string close = "\n" + kQwenThinkClose;
     for (size_t at = out.find(close); at != std::string::npos; at = out.find(close, at + kThinkEnd.size()))
         out.replace(at, close.size(), kThinkEnd);
     return out;
 }
 
-std::string ChatForm::to_parser(std::string_view text) const {
-    // Hy4's reply reaches the parser in Qwen's form already (Pieces)
-    return blocks_ ? blocks_control(qwen_to_blocks(text, *blocks_, false), *blocks_) : std::string(text);
-}
-
-std::string ChatForm::qwen_text(std::string_view text) const {
-    if (gemma4_) return Gemma4Translator().text(text);
-    return hy4_ ? TagTranslator(*hy4_).text(text) : std::string(text);
-}
-
-std::vector<std::string_view> ChatForm::stop_texts() const {
-    if (gemma4_) return {kG4Eos, kG4TurnClose, kG4RespOpen};
-    return {kImEnd, kEndOfText};
-}
-
-json ChatForm::kwargs(const json& kwargs) const {
-    if (hy4_) return hy4_kwargs(kwargs);
-    if (blocks_) return block_kwargs(kwargs);
-    if (gemma4_) return gemma4_kwargs(kwargs);
+/// a request's template kwargs in Qwen's form: an effort level the template refuses (`refused_levels`) as the next one
+/// up it takes, else the next one down
+json qwen_kwargs(const json& kwargs, const std::vector<std::string>& refused_levels) {
     const json& e = jget(kwargs, "reasoning_effort");
     auto refused = [&](std::string_view level) {
-        return std::find(refused_.begin(), refused_.end(), level) != refused_.end();
+        return std::find(refused_levels.begin(), refused_levels.end(), level) != refused_levels.end();
     };
     if (!e.is_string() || !refused(e.get_ref<const std::string&>())) return kwargs;
     const size_t n = std::size(kQwenEfforts);
@@ -632,51 +639,155 @@ json ChatForm::kwargs(const json& kwargs) const {
     if (take) out["reasoning_effort"] = kQwenEfforts[*take];
     return out;
 }
+}   // namespace
+
+ChatForm ChatForm::of_template(std::string_view source) {
+    ChatForm f;
+    if (std::optional<Hy4Tags> hy4_tags = Hy4Tags::from_template(source)) {
+        f.kind_ = Kind::kHy4;
+        f.hy4_ = std::move(*hy4_tags);
+    } else if (std::optional<BlockTags> block_tags = BlockTags::from_template(source)) {
+        f.kind_ = Kind::kBlocks;
+        f.blocks_ = std::move(*block_tags);
+    } else if (is_gemma4_template(source)) {
+        f.kind_ = Kind::kGemma4;
+    } else {   // Qwen's: its flavor and the effort levels its template refuses, by renders of it
+        const std::optional<std::string> off = probe_generation_prompt(source, {{"enable_thinking", false}});
+        f.compact_ = off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd));
+        for (const char* level : kQwenEfforts)
+            if (!probe_generation_prompt(source, {{"reasoning_effort", level}})) f.refused_.emplace_back(level);
+        if (f.refused_.size() == std::size(kQwenEfforts)) f.refused_.clear();   // it renders none: as it is
+    }
+    return f;
+}
+
+std::string ChatForm::to_model(std::string_view text, bool in_block) const {
+    switch (kind_) {
+        case Kind::kHy4: return qwen_to_hy4(text, hy4_);
+        case Kind::kBlocks: return qwen_to_blocks(text, blocks_, in_block);
+        case Kind::kGemma4: return qwen_to_gemma4(text);
+        case Kind::kQwen: break;
+    }
+    return compact_ ? compact_think_close(text) : std::string(text);
+}
+
+std::string ChatForm::to_parser(std::string_view text) const {
+    // Hy4's and Gemma 4's replies reach the parser in Qwen's form already (Pieces)
+    if (kind_ == Kind::kBlocks) return blocks_control(qwen_to_blocks(text, blocks_, false), blocks_);
+    return std::string(text);
+}
+
+std::string ChatForm::qwen_text(std::string_view text) const {
+    switch (kind_) {
+        case Kind::kHy4: return TagTranslator(hy4_).text(text);
+        case Kind::kGemma4: return Gemma4Translator().text(text);
+        case Kind::kBlocks:
+        case Kind::kQwen: break;
+    }
+    return std::string(text);
+}
+
+std::vector<std::string_view> ChatForm::stop_texts() const {
+    if (kind_ == Kind::kGemma4)
+        return std::vector<std::string_view>(std::begin(g4::kReplyEnds), std::end(g4::kReplyEnds));
+    return {kImEnd, kEndOfText};
+}
+
+json ChatForm::kwargs(const json& kwargs) const {
+    switch (kind_) {
+        case Kind::kHy4: return hy4_kwargs(kwargs);
+        case Kind::kBlocks: return block_kwargs(kwargs);
+        case Kind::kGemma4: return gemma4_kwargs(kwargs);
+        case Kind::kQwen: break;
+    }
+    return qwen_kwargs(kwargs, refused_);
+}
 
 ChatForm::MediaTags ChatForm::media_tags() const {
-    // a block form's picture block and the marker its template writes after the block's tag, no place for a video
-    if (blocks_) return {blocks_->image, blocks_->image_pad, ""};
-    if (hy4_) return {hy4_->image_start, hy4_->image_pad, hy4_->video_pad};
-    if (gemma4_) return {"<|image>", "<|image|>", "", "<image|>"};
-    return {"<|vision_start|>", "<|image_pad|>", "<|video_pad|>"};
+    switch (kind_) {
+        case Kind::kHy4: return {hy4_.image_start, hy4_.image_pad, hy4_.video_pad};
+        // a block form's picture block and the marker its template writes after the block's tag, no place for a video
+        case Kind::kBlocks: return {blocks_.image, blocks_.image_pad, ""};
+        case Kind::kGemma4:
+            return {std::string(g4::kImageStart), std::string(g4::kImagePad), "", std::string(g4::kImageEnd)};
+        case Kind::kQwen: break;
+    }
+    return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad};
 }
 
 std::string ChatForm::video_marker() const {
-    return hy4_ ? hy4_->video_start + hy4_->video_pad + hy4_->video_end
-                : std::string("<|vision_start|><|video_pad|><|vision_end|>");
+    return kind_ == Kind::kHy4 ? hy4_.video_start + hy4_.video_pad + hy4_.video_end : kQwenVideoGroup;
 }
 
 std::string ChatForm::video_text(int groups, const std::vector<double>& times) const {
     // Qwen3VLProcessor's: "<1.5 seconds><|vision_start|>" pads "<|vision_end|>" a pair of frames; the HunYuan team's
     // HY4 processor's: "<1.5 seconds><｜hy_image▁start｜>" pads "<｜hy_image▁end｜>" a frame, inside the video's own
     // tags
-    std::string out = hy4_ ? hy4_->video_start : std::string();
+    const bool is_hy4 = kind_ == Kind::kHy4;
+    const std::string group = is_hy4 ? hy4_.image_start + hy4_.video_pad + hy4_.image_end : kQwenVideoGroup;
+    std::string out = is_hy4 ? hy4_.video_start : std::string();
     for (int g = 0; g < groups; ++g) {
         char t[64];
         std::snprintf(t, sizeof t, "<%.1f seconds>", g < (int) times.size() ? times[(size_t) g] : 0.0);
         out += t;
-        out += hy4_ ? hy4_->image_start + hy4_->video_pad + hy4_->image_end
-                    : std::string("<|vision_start|><|video_pad|><|vision_end|>");
+        out += group;
     }
-    if (hy4_) out += hy4_->video_end;
+    if (is_hy4) out += hy4_.video_end;
     return out;
 }
 
 std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
-    if (hy4_) return last_piece == hy4_->think_open;   // its last tag says
-    if (gemma4_ && (last_piece == kG4ChanClose || last_piece == kG4RespClose)) return false;
+    switch (kind_) {
+        case Kind::kHy4: return last_piece == hy4_.think_open;   // its last tag says
+        case Kind::kGemma4:
+            if (last_piece == g4::kChannelClose || last_piece == g4::kResponseClose) return false;
+            break;
+        case Kind::kBlocks:
+        case Kind::kQwen: break;
+    }
     return std::nullopt;
 }
 
-ChatForm::Pieces::Pieces(const ChatForm& form, std::string_view prompt_end, bool thinking) : blocks_(form.blocks()) {
-    if (form.hy4_) tr_.emplace(*form.hy4_);
-    if (form.gemma4_) g4_.emplace(Gemma4Translator::start_of(prompt_end, thinking));
+ChatForm::Pieces::Pieces(const ChatForm& form, std::string_view prompt_end, bool thinking)
+    : kind_(form.kind_), blocks_(form.blocks()) {
+    if (kind_ == Kind::kHy4) hy4_.emplace(form.hy4_);
+    if (kind_ == Kind::kGemma4) gemma4_.emplace(Gemma4Translator::start_of(prompt_end, thinking));
 }
 
 std::string ChatForm::Pieces::piece(std::string_view s) {
-    if (blocks_) return block_piece(s, *blocks_);
-    if (g4_) return g4_->text(s);
-    return tr_ ? tr_->piece(s) : std::string(s);
+    switch (kind_) {
+        case Kind::kHy4: return hy4_->piece(s);
+        case Kind::kBlocks: return block_piece(s, *blocks_);
+        case Kind::kGemma4: return gemma4_->text(s);
+        case Kind::kQwen: break;
+    }
+    return std::string(s);
+}
+
+std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const MediaTokens& media,
+                                       const std::vector<int64_t>& rows) {
+    const char* const mismatch = "the prompt and its images do not match";
+    const bool wrapped = media.end >= 0;   // each pad between the start and the end (Gemma 4's)
+    std::vector<int32_t> out;
+    size_t k = 0;
+    for (size_t j = 0; j < ids.size(); ++j) {
+        const int32_t t = ids[j];
+        const bool pad = t == media.pad || t == media.video_pad;
+        if (pad && (wrapped || (j > 0 && ids[j - 1] == media.start))) {
+            if (k == rows.size()) throw RequestError(mismatch);
+            if (wrapped) out.push_back(media.start);
+            out.insert(out.end(), (size_t) rows[k++], t);
+            if (wrapped) out.push_back(media.end);
+        } else if (t == media.pad) {
+            out.insert(out.end(), media.pad_text.begin(), media.pad_text.end());
+        } else if (t == media.video_pad) {
+            out.insert(out.end(), media.video_pad_text.begin(), media.video_pad_text.end());
+        } else {
+            out.push_back(t);
+        }
+    }
+    if (k != rows.size()) throw RequestError(mismatch);
+    return out;
 }
 
 }   // namespace lamina

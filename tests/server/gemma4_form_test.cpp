@@ -4,7 +4,9 @@
 // a thought after the answer, calls with strings, numbers, nested values and none, two calls, a nested dict's quoted
 // key, tags inside strings (their text), a call head closed without its brace, a call that ends the thought, a forced
 // call's arguments - and the form's other translations: the server's Qwen-form text for a prompt, a rendered call as
-// Qwen's, the template's kwargs, where a prompt's end says thinking stops, the stop texts. (CPU only.)
+// Qwen's, the template's kwargs, where a prompt's end says thinking stops, the stop texts; a prompt's pictures as their
+// rows (expand_media_pads), between Gemma 4's start and end, and in a form whose template writes the start (Qwen's).
+// (CPU only.)
 #include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
@@ -60,6 +62,16 @@ Got run(const std::vector<std::string>& tokens, const std::string& prompt_end, b
 const std::string kAsked = "<|turn>model\n";                          // thinking on: a thought may open
 const std::string kInThought = "<|turn>model\n<|channel>thought\n";   // after a tool's result, thinking on
 const std::string kOff = "<|turn>model\n<|channel>thought\n<channel|>";
+
+/// whether the prompt's pads and the rows do not match (a RequestError)
+bool mismatched(const std::vector<int32_t>& ids, const lamina::MediaTokens& media, const std::vector<int64_t>& rows) {
+    try {
+        lamina::expand_media_pads(ids, media, rows);
+    } catch (const lamina::RequestError&) {
+        return true;
+    }
+    return false;
+}
 
 }   // namespace
 
@@ -236,6 +248,21 @@ int main() {
     // generation stops at the end of the text, the turn's close, or a tool's response the model would write itself
     const std::vector<std::string_view> stops = kForm.stop_texts();
     CHECK((stops == std::vector<std::string_view>{"<eos>", "<turn|>", "<|tool_response>"}));
+
+    // a picture: its pad alone in the template's render, the start and the end around its rows
+    const lamina::ChatForm::MediaTags tags = kForm.media_tags();
+    CHECK(tags.image_start == "<|image>" && tags.image_pad == "<|image|>" && tags.image_end == "<image|>");
+    CHECK(tags.video_pad.empty());
+    const lamina::MediaTokens g4 = {10, 11, -1, 12, {7, 8}, {}};
+    CHECK((lamina::expand_media_pads({1, 11, 2, 11}, g4, {2, 3}) ==
+           std::vector<int32_t>{1, 10, 11, 11, 12, 2, 10, 11, 11, 11, 12}));
+    // a form without an end: a pad right after the start is a medium's (a picture's, a video group's), another one
+    // a message's text
+    const lamina::MediaTokens qwen = {20, 21, 22, -1, {7}, {8, 9}};
+    CHECK((lamina::expand_media_pads({20, 21, 3, 21, 20, 22, 22}, qwen, {2, 1}) ==
+           std::vector<int32_t>{20, 21, 21, 3, 7, 20, 22, 8, 9}));
+    // more pads than rows, more rows than pads
+    CHECK(mismatched({1, 11, 11}, g4, {1}) && mismatched({20, 21}, qwen, {1, 1}));
 
     std::printf(fails == 0 ? "gemma4_form_test: ok\n" : "gemma4_form_test: %d failed\n", fails);
     return fails == 0 ? 0 : 1;
