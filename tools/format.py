@@ -78,6 +78,9 @@ def main() -> int:
     ap.add_argument("--clang-format", dest="exe", help="the clang-format to run")
     ap.add_argument("--any-version", action="store_true", help="run a clang-format other than the pinned version")
     a = ap.parse_args()
+    # (clang-format takes any file for C++: a CMakeLists.txt given would be rewritten)
+    if others := [f for f in a.files if not f.endswith(SUFFIXES)]:
+        sys.exit(f"format: not a C, C++ or CUDA source: {', '.join(others)}")
 
     exe = find_clang_format(a.exe)
     want = pinned_version()
