@@ -347,8 +347,10 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--dump-full-logits") o.dump_full = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--no-graph") o.graphs = false;
-        else if (a == "--prefill") o.prefill = std::max(0, std::atoi(next()));
-        else if (a == "--vision") o.vision = true;
+        else if (a == "--prefill") {   // (auto: the default)
+            const std::string v = next();
+            o.prefill = v == "auto" ? kPrefillRows : std::max(0, std::atoi(v.c_str()));
+        } else if (a == "--vision") o.vision = true;
         else if (a == "--emb") o.emb_file = next();
         else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {

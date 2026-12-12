@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -435,6 +436,13 @@ int gemma4_switch(Qwen35Line& q) {
     cudaSetDevice(dev);
     std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s\n", lamina::model_family_title(q.family), q.arch.c_str(), dev,
                  gpus[(size_t) dev].name.c_str());
+    std::string f_reserve = "--vram-reserve-mib", v_reserve;   // (the card's reserve=, where no option names one)
+    const bool given = std::any_of(q.rest.begin(), q.rest.end(), [&](const char* a) { return f_reserve == a; });
+    if (q.main_reserve && !given) {
+        v_reserve = std::to_string(*q.main_reserve >> 20);
+        q.rest.push_back(f_reserve.data());
+        q.rest.push_back(v_reserve.data());
+    }
     return lamina::gemma4::run((int) q.rest.size(), q.rest.data());
 }
 #endif
