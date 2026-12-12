@@ -1,7 +1,7 @@
 // src/server/family.hpp - what the server knows of each model family, in one table: the name it serves under, the
 // preset -m builds from, the model card's sampling, where its engine lends VRAM to the image encoder, where its drafts
 // come from. A family is a file's architecture, but for qwen4exp's two models: Qwen3.8-Flash-Next and Qwen4-35B-A3B
-// ("qwen4", told apart by their width) run the same engine path under facts of their own, and Gemma 4's three sizes
+// ("qwen4", told apart by their width) run the same engine path under facts of their own, and Gemma 4's five sizes
 // are served under names of their own.
 #pragma once
 

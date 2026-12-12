@@ -18,7 +18,6 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -73,12 +72,12 @@ void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T,
         q, g4fa::Src{c.k, c.v, c.cap, c.ring}, pos0, T, H, window, chunk, n_chunk, pacc, pm, pl);
 }
 
-/// A decode or verify forward's attention of a layer, its chunks' partials merged into out.  A full layer's 512-wide
-/// heads (G = 8 or 16 query heads a KV head, every cell of the context) on the tensor cores in chunks of kChunkCells,
-/// its rows in m-tiles of 16 (one, two or four a block as the rows need: four took 64 rows 2.5% sooner than two blocks
-/// of two); a window layer's (2 query heads a KV head over 1,024 cells) a warp a row's head (k_attn_dec), which left
-/// the m-tiles mostly empty there (the tensor cores' 4.7% slower at 78K tokens), in chunks of kSwaChunkCells (64:
-/// 3-5% faster decodes than 256, 32 the same at a short context and 5% slower at 78K with drafts).
+/// A decode or verify forward's attention of a layer, its chunks' partials merged into out, by its heads' width.  The
+/// 512-wide heads (the full layers': 8 or 16 query heads a KV head over the whole context) on the tensor cores in
+/// chunks of kChunkCells, the rows in m-tiles (one, two or four a block as the rows need: four sooner than two blocks
+/// of two); the 256-wide (the window layers': 2 query heads a KV head over the window) a warp a row's head
+/// (k_attn_dec), where m-tiles would stay mostly empty and run slower, in chunks of kSwaChunkCells (the fastest decodes
+/// at long contexts).
 template <int HD>
 void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {

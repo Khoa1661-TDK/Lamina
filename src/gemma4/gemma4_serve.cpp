@@ -313,8 +313,7 @@ struct Serve {
 
 // ------------------------------------------------------------------------------------------------ the command line
 // --prefill auto (the default): a prompt chunk's rows, doubled up to the most while the VRAM holds the whole context
-// beside them (the 78K-token prompt: 12B 1,844 / 1,965 / 2,013 tok/s at 1,024 / 2,048 / 4,096 rows, 26B-A4B 3,129 /
-// 3,556 / 3,961; at 8,192 12B 1,949, 26B-A4B 4,061)
+// beside them (on long prompts each doubling up to 4,096 rows is faster; 8,192 is slower for the 12B)
 constexpr int kPrefillRows = 1024, kPrefillMaxRows = 4096;
 
 struct Args {

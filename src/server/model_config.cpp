@@ -578,9 +578,8 @@ constexpr double kMoveBelowShare = 0.8;     // the start moves the looped layers
                                             // under this share of the experts
 constexpr double kEncoderSlackMiB = 64.0;   // beside the image encoder's projector on its card
 // Gemma 4: what its engine keeps on its card beside the weights, the drafter, the cells and their partial sums: a
-// prompt chunk's buffers and the CUDA context (its start held the 31B with the Q4_0 drafter at 55,552 cells on a
-// 24 GiB card at the 700 MiB reserve: 1.82 GiB beside them); the decode attention's partial sums, a float each of a
-// verify window's 8 rows' query values, and two, a 256-cell chunk
+// prompt chunk's buffers and the CUDA context (the 31B's start with its drafter, measured, and a margin); the decode
+// attention's partial sums, a float each of a verify window's 8 rows' query values, and two, a 256-cell chunk
 constexpr double kGemma4BesideGiB = 1.9;
 constexpr double kGemma4PartsPerCell = 8.0 / 256.0;
 

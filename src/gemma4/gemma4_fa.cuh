@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
 constexpr int kDecDW = 128;   // a decode warp's dims of its rows
 constexpr int kDecBc = 16;    // cells a decode tile
 
-/// a decode block's m-tiles: MT, and a quarter of a 512-wide head's dims (or a half of a 256-wide one) a warp
+/// a decode block's m-tiles: MT, and a quarter of a 512-wide head's dims a warp (the 256-wide: k_attn_dec)
 template <int HD> __host__ __device__ constexpr int dec_parts() { return HD / kDecDW; }
 template <int HD, int MT> __host__ __device__ constexpr int dec_threads() { return 32 * MT * dec_parts<HD>(); }
 template <int HD, int MT> struct DecSmem {

@@ -1,19 +1,21 @@
 // src/vision/cuda_encoder.cu - the image encoder on the engine's own CUDA kernels (include/lamina/vision/encoder.hpp).
 //
-// The tower and the adapters of both projector types as products on the tensor cores (kernels/gemm.hpp: FP16 in,
-// FP32 sums; FP32 on the float units for the few FP32 matrices) or, for a Q8_0 matrix, through llama.cpp's MMQ, with
-// small kernels between them and one tensor-core kernel for the attention.  Activations are FP32 between the
-// products; the products' inputs are rounded to FP16 (to q8_1 for MMQ) and summed in FP32.
+// The towers and the adapters of the projector types (projector_types.hpp) as products on the tensor cores
+// (kernels/gemm.hpp: FP16 in, FP32 sums; FP32 on the float units for the few FP32 matrices) or, for a Q8_0 matrix,
+// through llama.cpp's MMQ, with small kernels between them and one tensor-core kernel for the attention.  Activations
+// are FP32 between the products; the products' inputs are rounded to FP16 (to q8_1 for MMQ) and summed in FP32.
 //
-//   patches     host: each 16x16x3 patch a row of 768 (Qwen: in the order of the 2x2 groups; a video's pair: the two
-//               frames' patches side by side, 1,536); device: one FP32 product with the patch kernel (Qwen: its two
-//               kernels summed, or side by side for a pair), the bias, the position table added (resampled on the
-//               host: projector.hpp)
+//   patches     host: each patch a row of its pixels (16x16x3: 768) (Qwen: in the order of the 2x2 groups; a video's
+//               pair: the two frames' patches side by side, 1,536); device: one FP32 product with the patch kernel
+//               (Qwen: its two kernels summed, or side by side for a pair), the bias, the position table added
+//               (resampled on the host: projector.hpp)
 //   a block     LayerNorm, q k v (one matrix, or three), Qwen: the 2-D rotary positions on q and k, the attention,
 //               the output projection, the residual; LayerNorm, up, GELU, down, the residual
 //   Qwen        a last LayerNorm, each 2x2 group's four rows as one, two linear layers with GELU between
 //   Hy4         an RMS norm, each 2x2 group's four rows as one through the 2x2 convolution's matrix, GELU (erf), the
 //               1x1 convolution's matrix, and the newline row after each row of cells
+//   Inkling 2   a class token's row before the patches; a last norm where the file has one, then the patches' rows,
+//               each 2x2 group's four side by side through a matrix, the exact GELU, a second matrix
 //   Gemma 4     gemma4v: the patches in [-1, 1] rounded to FP16 (mtmd's im2col), its two position tables' rows; blocks
 //               of RMS norms - each head's q and k with weights, v without, the 2-D rotary positions (NEOX) between -
 //               an unscaled attention, the outputs normed before their residuals, a gated FFN of GELU (tanh); the
@@ -25,9 +27,9 @@
 // The attention (k_vit_attn) is flash attention on the tensor cores, lamina/kernels/fa_tile64.cuh's tiles and step
 // (the qwen35 path's prompt kernel shares their K and V layout and loader), without a mask: a block takes 64 query
 // rows of one head and walks all cells in tiles of 32, double-buffered through cp.async; q, k and v are FP16 with
-// each head's 72 values padded to 80 (five steps of 16), the scores and the outputs FP32 sums, the softmax online.
-// LAMINA_VISION_ATTN=ref computes it instead as two plain products around a softmax over the whole score matrix: the
-// reference the kernel is checked against.
+// each head's values (72, Inkling 2's 64) padded to 80 (five steps of 16), the scores and the outputs FP32 sums, the
+// softmax online. LAMINA_VISION_ATTN=ref computes it instead as two plain products around a softmax over the whole
+// score matrix: the reference the kernel is checked against.
 //
 // On the device: the weights in one block in the file's types (BF16 turned to FP16; a Q8_0 matrix its blocks, which
 // FP16 products dequantize into a scratch a product), sized by a first pass of load(); two buffers of a row a patch
@@ -224,7 +226,7 @@ __global__ void k_pool_std(const float* x, float* out, const float* b, const flo
 }
 
 constexpr int kHeadPad = 80;     // a head's values as the attention takes them: its 72 (Inkling 2's 64) and zeros to 80
-constexpr int kRopeFreqs = 18;   // rotary pairs a section at most: Qwen's d_head / 4 (Inkling 2's 16)
+constexpr int kRopeFreqs = 18;   // rotary pairs a section at most: Qwen's and Gemma 4's d_head / 4 (Inkling 2's 16)
 
 /// A chunk's q, k and v rows ([T][3 E] FP32, the three one after the other, plus their bias) into the attention's
 /// FP16 layouts: q16 [token][head][80], k16 and v16 [head][token][80], a head's values padded with zeros.  With `cs`
@@ -1299,7 +1301,7 @@ private:
                 if (ink) k_add_scaled<<<grid1(T * E), kThreads, 0, st_>>>(x_ + t0 * E, c32_, l.down_b, l.ls2, T, E);
                 else k_add<<<grid1(T * E), kThreads, 0, st_>>>(x_ + t0 * E, c32_, l.down_b, T, E);
             }
-            if (il < 2 || il == proj_.n_layer - 1) dump("layer" + std::to_string(il), x_, (size_t) N * E);
+            if (dump_layer(il)) dump("layer" + std::to_string(il), x_, (size_t) N * E);
         }
 
         const int proj = proj_.projection_dim;
@@ -1444,7 +1446,7 @@ private:
                 mul_into_c32(l.down, T, E);
                 k_rms_add<<<(unsigned) T, kNormThreads, 0, st_>>>(x_ + t0 * E, c32_, l.post_ffn, E, eps);
             }
-            if (il < 2 || il == proj_.n_layer - 1) dump("layer" + std::to_string(il), x_, (size_t) N * E);
+            if (dump_layer(il)) dump("layer" + std::to_string(il), x_, (size_t) N * E);
         }
         // the pooler into h_: k x k patches a token, scaled by sqrt(E) and standardized, then RMS-normed
         const int k = proj_.n_merge, ox = pw / k, n_tok = ox * (ph / k);
@@ -1492,7 +1494,10 @@ private:
         to_device(cs_, table.data(), table.size() * 4);
     }
 
-    /// LAMINA_VISION_DUMP=<folder>: a buffer's floats as <folder>/<name>.f32 (the ggml encoder writes the same stages)
+    /// the layers dump() writes: the first two and the last (the ggml encoder's tap_layer)
+    bool dump_layer(int il) const { return il < 2 || il == proj_.n_layer - 1; }
+    /// LAMINA_VISION_DUMP=<folder>: a buffer's floats as <folder>/<name>.f32, the ggml encoder's taps of the same name
+    /// (Gemma 4's: embed and the layers alone)
     void dump(const std::string& name, const float* d, size_t n) {
         const char* dir = std::getenv("LAMINA_VISION_DUMP");
         if (dir == nullptr) return;

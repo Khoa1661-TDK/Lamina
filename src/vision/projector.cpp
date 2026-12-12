@@ -98,7 +98,7 @@ void read_shape(ProjectorParams& pp, const Keys& k) {
     k.rgb("clip.vision.image_mean", pp.mean);
     k.rgb("clip.vision.image_std", pp.std);
     if (!type->gelu && !k.boolean("clip.use_gelu")) throw std::runtime_error("its feed-forward activation is not GELU");
-    // (Gemma 4's encoder-free projector has no blocks, so no heads: Google's file names none, unsloth's one)
+    // (Gemma 4's encoder-free projector has no blocks, and no heads: Google's file a head count of 0, unsloth's 1)
     const bool blocks = pp.kind != ProjectorKind::gemma4uv;
     if (pp.n_embd <= 0 || pp.patch_size <= 0 ||
         (blocks ? pp.n_layer < 1 || pp.n_head <= 0 || pp.n_embd % pp.n_head != 0 || pp.n_head_kv != pp.n_head

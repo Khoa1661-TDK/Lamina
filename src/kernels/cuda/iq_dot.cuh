@@ -1,8 +1,7 @@
 // src/kernels/cuda/iq_dot.cuh - the GGUF formats' dot products against q8_1 activations (one call covers a slice of a
-// block), for iq_kernels.cu and the parity test that keeps its earlier expert kernels: the i-quants, Q4_1, Q5_0, Q5_1,
-// Q2_K, IQ1_S, NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from vecdotq.cuh;
-// and
-// --expert-math exact's dots against the CPU's activation formats (Q8_K, Q8_0, Q8_1).
+// block), for iq_kernels.cu and the parity test that keeps its earlier expert kernels: the i-quants, Q4_0, Q4_1, Q5_0,
+// Q5_1, Q2_K, IQ1_S, NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from
+// vecdotq.cuh; and --expert-math exact's dots against the CPU's activation formats (Q8_K, Q8_0, Q8_1).
 //
 // Transcribed from llama.cpp (ggml/src/ggml-cuda/vecdotq.cuh at the commit in third_party/ggml/VERSION.txt; MIT
 // license, third_party/ggml/LICENSE); the i-quants apply their signs another way (`sign_masks`), with the same
@@ -950,10 +949,11 @@ LAMINA_TQP_FMT(GgmlType::TQP7)
 // clang-format on
 // clang-format off
 #define LAMINA_FMTS(X)                                                                                                 \
-    X(GgmlType::Q4_0) X(GgmlType::Q5_0) X(GgmlType::Q5_1) X(GgmlType::Q8_0) X(GgmlType::Q3_K) X(GgmlType::Q4_K) X(GgmlType::Q5_K)        \
-    X(GgmlType::Q6_K) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
-    X(GgmlType::IQ4_NL) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ4_XS) X(GgmlType::IQ1_M) X(GgmlType::BF16) \
-    X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q2_0) X(GgmlType::Q4_1) X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
+    X(GgmlType::Q4_0) X(GgmlType::Q5_0) X(GgmlType::Q5_1) X(GgmlType::Q8_0) X(GgmlType::Q3_K) X(GgmlType::Q4_K)        \
+    X(GgmlType::Q5_K) X(GgmlType::Q6_K) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS)                  \
+    X(GgmlType::IQ1_S) X(GgmlType::IQ4_NL) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ4_XS)                   \
+    X(GgmlType::IQ1_M) X(GgmlType::BF16) X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q2_0) X(GgmlType::Q4_1)     \
+    X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
 // clang-format on
 
 inline int fmt_qk(int t) {

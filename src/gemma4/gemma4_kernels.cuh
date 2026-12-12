@@ -1,9 +1,9 @@
 // src/gemma4/gemma4_kernels.cuh - the Gemma 4 path's own kernels beside the shared ones: the embedding's scale, the
 // per-layer inputs (E2B, E4B), the norms (each fused with the residual add before it and the norm after it), the
-// attention's preparation (q, k and v normed, RoPE, the cells' store), the decode attention (flash-decoding over
-// 256-cell chunks, the window layers over their ring) and its merge, GEGLU, the router's top-k, the experts' combine,
-// the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part of gemma4_engine.cu: included there alone, inside
-// an anonymous namespace, after the headers it reads.
+// attention's preparation (q, k and v normed, RoPE, the cells' store), the 256-wide heads' decode attention
+// (flash-decoding over chunks, a window layer's over its ring; the 512-wide heads': gemma4_fa.cuh) and its merge,
+// GEGLU, the router's top-k, the experts' combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part
+// of gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
 // eps) then times its weight; RoPE is NEOX's with ggml-cuda's theta (pos * theta_scale^i / freq_factor); GELU is the
@@ -201,7 +201,10 @@ __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, c
 /// sum for the chunk (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  The chunks start
 /// at the first row's window (`window` 0: at 0).  grid (n_chunk, HKV, ceil(T G / np)), block 32 max(np, kDecWarps),
 /// dynamic shared attn_smem<HD>(np).
-template <int HD> __host__ __device__ constexpr int attn_tile() { return HD >= 512 ? 16 : 32; }
+template <int HD> __host__ __device__ constexpr int attn_tile() {   // cells a tile
+    static_assert(HD == lamina::gemma4::sizes::kHeadNarrow, "the 256-wide heads (the 512-wide: k_fa_dec)");
+    return 32;
+}
 template <int HD> __host__ __device__ constexpr size_t attn_stage() {   // a stage's K and V tiles, in bytes
     return (size_t) 2 * attn_tile<HD>() * HD * sizeof(__half);
 }
