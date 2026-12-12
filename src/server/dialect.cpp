@@ -720,14 +720,14 @@ json ChatForm::kwargs(const json& kwargs) const {
 
 ChatForm::MediaTags ChatForm::media_tags() const {
     switch (kind_) {
-        case Kind::kHy4: return {hy4_.image_start, hy4_.image_pad, hy4_.video_pad};
+        case Kind::kHy4: return {hy4_.image_start, hy4_.image_pad, hy4_.video_pad, ""};
         // a block form's picture block and the marker its template writes after the block's tag, no place for a video
-        case Kind::kBlocks: return {blocks_.image, blocks_.image_pad, ""};
+        case Kind::kBlocks: return {blocks_.image, blocks_.image_pad, "", ""};
         case Kind::kGemma4:
             return {std::string(g4::kImageStart), std::string(g4::kImagePad), "", std::string(g4::kImageEnd)};
         case Kind::kQwen: break;
     }
-    return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad};
+    return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad, ""};
 }
 
 std::string ChatForm::video_marker() const {
