@@ -98,7 +98,6 @@ using lamina::core::dmalloc;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::graph_capture;
 using lamina::core::heap_new;
 using lamina::core::hmalloc;
 using lamina::core::soft;
@@ -614,8 +613,7 @@ struct Engine {
             body();
             return;
         }
-        if (!gx) gx = graph_capture(st, body);
-        CK(cudaGraphLaunch(gx, st));
+        lamina::core::graph_launch(st, gx, body);
     }
 
     // ---- pictures (--vision).  A request with pictures hands the engine its rows (the encoder's, in prompt order),

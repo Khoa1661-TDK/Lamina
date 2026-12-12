@@ -432,12 +432,8 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
     CK(cudaMemcpyAsync(d_pick, &h_draft->tok, sizeof(int32_t), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_h, hn, (size_t) m->g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
     for (int i = 0; i < n; ++i) {
-        if (use_graphs) {
-            if (!gdraft) gdraft = lamina::core::graph_capture(st, [&] { draft_step(); });
-            CK(cudaGraphLaunch(gdraft, st));
-        } else {
-            draft_step();
-        }
+        if (use_graphs) lamina::core::graph_launch(st, gdraft, [&] { draft_step(); });
+        else draft_step();
         CK(cudaMemcpyAsync(&h_draft->pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         const int32_t t = h_draft->pick;

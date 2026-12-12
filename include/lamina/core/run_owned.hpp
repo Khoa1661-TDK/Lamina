@@ -220,6 +220,11 @@ template <class Record> cudaGraphExec_t graph_capture(cudaStream_t s, Record&& r
     }
     return graph_end(s);
 }
+/// `record()`'s work launched on `s` through graph `gx`, captured at the first call (graph_capture)
+template <class Record> void graph_launch(cudaStream_t s, cudaGraphExec_t& gx, Record&& record) {
+    if (!gx) gx = graph_capture(s, record);
+    LAMINA_CK(cudaGraphLaunch(gx, s));
+}
 /// A graph the pointers it was captured on no longer hold for, freed now (or once a launch of it is through)
 inline void graph_drop(cudaGraphExec_t g) {
     if (g == nullptr) return;

@@ -474,9 +474,7 @@ void Engine::part_body(int T, int heads) {
 void Engine::forward_part(int T, int heads) {
     // graphs for the decode and verify windows (every row's logits), eagerly otherwise
     if (use_graphs && !map_on && heads == T) {
-        cudaGraphExec_t& gr = gx[T];
-        if (!gr) gr = lamina::core::graph_capture(st, [&] { part_body(T, heads); });
-        CK(cudaGraphLaunch(gr, st));
+        lamina::core::graph_launch(st, gx[T], [&] { part_body(T, heads); });
         return;
     }
     part_body(T, heads);
