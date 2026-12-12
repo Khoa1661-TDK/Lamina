@@ -515,7 +515,7 @@ int nvfp4_il_parity(cudaStream_t s) {
     using lamina::kernels::NativeExpertLayout;
     constexpr int64_t N = 2304, F = 1152;
     NativeExpertLayout L = lamina::kernels::native_expert_layout(40, 40, N, F);
-    L.act = 1;
+    L.act = lamina::kernels::ExpertAct::inkling;
     L.act_beta = 4.0f;
     L.act_lbeta = 3.0f;
     L.scale_off = (L.bytes + 7) / 8 * 8;
