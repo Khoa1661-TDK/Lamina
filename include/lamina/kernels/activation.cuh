@@ -6,7 +6,7 @@
 //   _rn    the same exponential, the division correctly rounded (what `/` is in a file without the flag)
 //   _expf  CUDA's expf (within 2 ulp) and the division correctly rounded, the qwen35 path's: for files without the
 //          flag (under it, expf is __expf)
-// And ggml's tanh GELU (GEGLU is gelu(gate) * up).
+// And SwiGLU's clamped form, ggml's tanh GELU (GEGLU is gelu(gate) * up).
 #pragma once
 
 #include "lamina/kernels/fast_math.cuh"
@@ -16,6 +16,16 @@
 namespace lamina::kernels {
 
 __device__ __forceinline__ float silu_fast(const float x) { return __fdividef(x, 1.0f + __expf(-x)); }
+
+/// silu_fast(g) * u, clamped where lim > 0 as ggml's swiglu clamp (Hy4-flash's routed experts): silu(min(g, L)) *
+/// clamp(u, -L, L)
+__device__ __forceinline__ float swiglu_clamped(float g, float u, const float lim) {
+    if (lim > 0.f) {
+        g = fminf(g, lim);
+        u = fminf(fmaxf(u, -lim), lim);
+    }
+    return silu_fast(g) * u;
+}
 
 /// `1.0f / y` under --use_fast_math in a file of either mode: __fdividef(1, y) under the flag adds a flushing move
 __device__ __forceinline__ float sigmoid_fast(const float x) { return frcp_fm(1.0f + __expf(-x)); }

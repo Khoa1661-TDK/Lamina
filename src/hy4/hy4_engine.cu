@@ -950,18 +950,8 @@ void Prompt::run_group(MoeDev& d, Layer& l, int T, const Group& gr, float* acc) 
     gu.dst = d.gu;
     gu.ld_dst = 2 * F;
     d.mmq->run(gu, d.st);
-    const int64_t nh = (int64_t) gr.n_ent * F;
-    hy4p::k_swiglu_split<<<blocks(nh), hy4k::kThreads, 0, d.st>>>(d.gu, d.h, F, nh, l.fmt.swiglu_limit);
-    MMQ::quantize(d.h, nullptr, d.hq, l.fmt.d_type, F, F, gr.n_ent, d.st);
-    MMQ::Product dn = gu;
-    dn.w = gr.w + l.fmt.down_off;
-    dn.type = l.fmt.d_type;
-    dn.w_rows = Ld;
-    dn.w_cols = F;
-    dn.xq = d.hq;
-    dn.dst = d.rows;
-    dn.ld_dst = Ld;
-    d.mmq->run(dn, d.st);
+    MMQ::swiglu(d.gu, d.h, gr.n_ent, F, false, d.st, l.fmt.swiglu_limit);
+    d.mmq->run_down(gu, l.fmt.down_off, l.fmt.d_type, d.h, d.hq, d.rows, d.st);
     hy4p::k_accum_runs<<<gr.n_runs, hy4k::kThreads, 0, d.st>>>(
         d.rows, d.plan + gr.o_rtok, d.plan + gr.o_rstart, d.plan + gr.o_rent,
         reinterpret_cast<const float*>(d.plan + gr.o_rw), acc, Ld);

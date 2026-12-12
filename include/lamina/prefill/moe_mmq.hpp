@@ -107,6 +107,12 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// The down product after `gate_up`, a gate+up product reading its matrices at `w` (not through `tab`): `h`
+    /// ([total_rows, w_rows / 2], the gated activation of gate_up's rows) quantized into `hq` for `down_type`, times
+    /// each expert's down matrix ([w_cols, w_rows / 2], `down_off` bytes into its blob) into `dst` ([total_rows,
+    /// w_cols]); the experts, their rows and the row map gate_up's.
+    void run_down(const Product& gate_up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
+                  void* stream);
     /// A dense product: dst[t, r] (`ld_dst` floats a row) = row r of `w` ([rows, cols] of `ggml_type`) . row t of `xq`
     /// (quantize / quantize_f16 of `T` rows of `cols`).
     void run_dense(const void* w, int ggml_type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,
@@ -128,8 +134,9 @@ bool gather_native_group(const uint8_t* const* blob, int n, size_t up_off, size_
                          size_t d_bytes, void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Lamina pack) or split
-/// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream);
+/// (gate k, up n_ff + k: GGUF); clamped where `limit` > 0 (activation.cuh's swiglu_clamped).  FP32 out (the down
+/// product's quantizer reads floats).
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, float limit = 0.f);
 
 /// swiglu() and quantize() of its h (n_ff a multiple of 4) in one kernel, their bytes: H's q8_1 rows for the down
 /// product without the FP32 rows between.  Not for a native_fp4 type (the process ends).

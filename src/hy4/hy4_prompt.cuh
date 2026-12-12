@@ -412,20 +412,6 @@ __global__ void k_gather_q8(const uint4* __restrict__ src, uint4* __restrict__ d
     }
 }
 
-/// h [rows][F] = SwiGLU of gu [rows][gate F | up F], clamped as the native kernels' swiglu_l (L > 0: silu(min(g, L)) *
-/// clamp(u, -L, L))
-__global__ void k_swiglu_split(const float* gu, float* h, int F, int64_t n, float L) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int64_t r = i / F, c = i % F;
-    float g = gu[r * 2 * F + c], u = gu[r * 2 * F + F + c];
-    if (L > 0.f) {
-        g = fminf(g, L);
-        u = fminf(fmaxf(u, -L), L);
-    }
-    h[i] = lamina::kernels::silu_fast(g) * u;
-}
-
 /// A group's routed rows added to their tokens' sums: run j (token tok[j], the group's entries ent[start[j] ..
 /// start[j + 1]) in pick order, weights wt alongside) acc[tok] += sum w_e rows[e] in that order.  A block per run.
 __global__ void k_accum_runs(const float* __restrict__ rows, const int32_t* __restrict__ tok,

@@ -321,16 +321,7 @@ void Engine::experts_mmq(const Layer& L, int T) {
     gu.ld_dst = 2 * FE;
     mctx->run(gu, st);
     g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-    MMQ::quantize(mq_h, nullptr, mq_hq, L.gl.d_type, FE, FE, n_ent, st);
-    MMQ::Product dn = gu;
-    dn.w = L.experts + L.gl.down_off;
-    dn.type = L.gl.d_type;
-    dn.w_rows = N;
-    dn.w_cols = FE;
-    dn.xq = mq_hq;
-    dn.dst = erows;
-    dn.ld_dst = N;
-    mctx->run(dn, st);
+    mctx->run_down(gu, L.gl.down_off, L.gl.d_type, mq_h, mq_hq, erows, st);
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
 }
 

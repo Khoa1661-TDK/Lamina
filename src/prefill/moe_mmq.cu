@@ -91,13 +91,13 @@ __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const ui
 }
 
 __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
-                              bool interleaved) {
+                              bool interleaved, float limit) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
     const int64_t r = i / n_ff, k = i % n_ff;
     const float* row = gu + r * 2 * n_ff;
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
-    h[i] = lamina::kernels::silu_fast(g) * u;
+    h[i] = lamina::kernels::swiglu_clamped(g, u, limit);
 }
 
 __global__ void iota_kernel(int32_t* dst, int64_t n) {
@@ -623,6 +623,22 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
+void Context::run_down(const Product& gate_up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
+                       void* stream) {
+    if (gate_up.tab) lamina::kernels::refuse("prefill mmq: run_down reads down matrices at w, not through a table");
+    const int64_t n_ff = gate_up.w_rows / 2;
+    quantize(h, nullptr, hq, down_type, n_ff, n_ff, gate_up.total_rows, stream);
+    Product down = gate_up;
+    down.w = (const uint8_t*) gate_up.w + down_off;
+    down.type = down_type;
+    down.w_rows = gate_up.w_cols;
+    down.w_cols = n_ff;
+    down.xq = hq;
+    down.dst = dst;
+    down.ld_dst = gate_up.w_cols;
+    run(down, stream);
+}
+
 void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,
                         int64_t ld_dst, void* stream) {
     if (T <= 0) return;
@@ -705,9 +721,9 @@ bool gather_native_group(const uint8_t* const* blob, int n, size_t up_off, size_
     return true;
 }
 
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, float limit) {
     if (rows <= 0) return;
-    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
+    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved, limit);
     ck(cudaGetLastError(), "swiglu");
 }
 

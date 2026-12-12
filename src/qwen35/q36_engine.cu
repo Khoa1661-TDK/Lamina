@@ -538,23 +538,7 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
         gu.ld_dst = 2 * FF;
         mctx->run(gu, st);
         MMQ::swiglu(mq_gu, mq_h, n_ent, FF, false, st);
-        MMQ::quantize(mq_h, nullptr, mq_hq, L.L.d_type, FF, FF, n_ent, st);
-        MMQ::Product dn;
-        dn.w = wbase + L.L.down_off;
-        dn.type = L.L.d_type;
-        dn.w_rows = N;
-        dn.w_cols = FF;
-        dn.expert_bytes = L.stride;
-        dn.n = ne;
-        dn.xq = mq_hq;
-        dn.bounds = rbounds;
-        dn.ids = ident;
-        dn.ids_rows = ident_rows;
-        dn.total_rows = n_ent;
-        dn.max_rows = maxr;
-        dn.dst = eparts;
-        dn.ld_dst = N;
-        mctx->run(dn, st);
+        mctx->run_down(gu, L.L.down_off, L.L.d_type, mq_h, mq_hq, eparts, st);
         if (lhy(li)) stream_done();
         prow = rinv;
     } else {

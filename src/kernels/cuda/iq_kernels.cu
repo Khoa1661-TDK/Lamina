@@ -32,23 +32,13 @@ static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == 
 namespace lamina::kernels {
 namespace {
 
-/// silu(g) * u, with the clamp (swiglu_limit > 0: silu(min(g, L)) * clamp(u, -L, L)); without it the expression as the
-/// kernels had it.  ggml-cuda's SiLU (this file compiles without fast math, for the exact kernels' IEEE arithmetic).
-__device__ __forceinline__ float swiglu_l(float g, float u, float lim) {
-    if (lim > 0.f) {
-        g = fminf(g, lim);
-        u = fminf(fmaxf(u, -lim), lim);
-    }
-    return silu_fast(g) * u;
-}
-
 /// A layout's activation of a gate and an up value (ExpertAct): SwiGLU, Inkling 2's (the gate capped at beta and up
 /// at lbeta), or ggml's tanh GELU of the gate times up
 __device__ __forceinline__ float expert_act(float g, float u, const NativeExpertLayout& L) {
     if (L.act == ExpertAct::inkling)
         return L.act_beta * tanhf(g / L.act_beta) / (1.0f + __expf(-g)) * (L.act_lbeta * tanhf(u / L.act_lbeta));
     if (L.act == ExpertAct::gelu) return gelu_tanh(g) * u;
-    return swiglu_l(g, u, L.swiglu_limit);
+    return swiglu_clamped(g, u, L.swiglu_limit);
 }
 /// A blob's two scales (its gate/up rows' products, its down rows'), or 1: `which` 0 or 1
 __device__ __forceinline__ float blob_scale(unsigned long long blob, const NativeExpertLayout& L, int which) {
@@ -292,7 +282,7 @@ __device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* w
     rows_sub<TG, 16, NS, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
-        for (int c = 0; c < NE; ++c) sh[c][col] = swiglu_l(v[0][c], v[1][c], lim);
+        for (int c = 0; c < NE; ++c) sh[c][col] = swiglu_clamped(v[0][c], v[1][c], lim);
 }
 
 // native_gus_kernel for gate/up rows of NS calls (n_embd 2560: 80, 2048: 64): a half-warp takes a column of h (its gate
@@ -536,7 +526,7 @@ __device__ __forceinline__ void gu_h_pass(const uint8_t* wg, const uint8_t* wu, 
     rows_sub<TG, 16, kHadGuCalls, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
-        for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_l(v[0][c], v[1][c], lim);
+        for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_clamped(v[0][c], v[1][c], lim);
 }
 
 template <int TG>
