@@ -577,14 +577,17 @@ The engine runs Google's Gemma 4 (GGUF architecture `gemma4`), its E2B, E4B, 12B
 own (`src/gemma4`): the engine switches to it from the model file's header. unsloth's QAT files run (UD-Q4_K_XL, Q4_0
 throughout: 2.4, 3.9, 6.2, 13.3 and 16.1 GiB), and the files of their 12B, 26B-A4B and 31B repositories: the K-quants
 and i-quants, Q4_0, Q4_1 and Q8_0, the UD files' F16 and BF16 layers, the 26B-A4B's MXFP4 experts (MXFP4_MOE) and the
-BF16 files (F16 and BF16 matrices and BF16 experts read float activations, as llama.cpp's). A model one GPU holds runs
-on it, the config's first card; one it does not hold has its layers split over the fewest of the config's cards that
-hold them at a context of 32,768 cells (`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every
-other GPU), each card's share in proportion to its free VRAM, the last with the embedding, the head and the drafter; a
-forward's rows go from card to card (`--layer-split N,N` sets the layers each takes). A split gives one card's
-numbers; spread so, the 31B's Q8_0 over three cards decoded 14% faster than with each card filled in turn. E2B's and E4B's per-layer
-inputs' table (1.2 and 1.5 GiB) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM, and
-their layers on one card. Five layers of six attend their last 1,024 tokens and the
+BF16 files (F16 and BF16 matrices and BF16 experts read float activations, as llama.cpp's). Google's own GGUFs run too
+(`google/gemma-4-<size>-it-qat-q4_0-gguf`: QAT Q4_0 with a Q6_K embedding, their projectors named `*-mmproj.gguf`);
+they come without a drafter, and the one in unsloth's QAT repository of the size pairs with them (`--drafter`: on the
+12B as many drafts a pass as on unsloth's file). A model one GPU holds runs on it, the config's first card; one it does
+not hold has its layers split over the fewest of the config's cards that hold them at a context of 32,768 cells
+(`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every other GPU), each card's share in
+proportion to its free VRAM, the last with the embedding, the head and the drafter; a forward's rows go from card to
+card (`--layer-split N,N` sets the layers each takes). A split gives one card's numbers; spread so, the 31B's Q8_0 over
+three cards decoded 14% faster than with each card filled in turn. E2B's and E4B's per-layer inputs' table (1.2 and
+1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
+and their layers on one card. Five layers of six attend their last 1,024 tokens and the
 sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;
 E2B's and E4B's later layers read the K and V of the last layers before them: 6 KiB a token on E2B, 16 on E4B and the
 12B, 20 on the 26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the

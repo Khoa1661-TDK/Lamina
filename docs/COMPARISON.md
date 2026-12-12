@@ -658,6 +658,22 @@ The Q4_1 and F16 files' KL is higher than the BF16 file's for llama.cpp's own ro
 products multiply the two scales in halves, and its F16 products sum in halves; Lamina's sums are floats (BF16, where
 both engines sum floats, agrees to 7e-6). The 31B's BF16 (57 GiB) is more than these three cards hold.
 
+Google's own GGUFs (`google/gemma-4-<size>-it-qat-q4_0-gguf`, 2026-12-12: the QAT weights in Q4_0, the embedding and
+E2B's and E4B's per-layer inputs in Q6_K), each on one RTX 3090, checked the same way, and the picture questions with
+their own projectors (BF16; the 12B's without a tower) in both engines:
+
+| File | Generation, llama.cpp / Lamina (t/s) | Argmax agreement | Mean KL | Pictures right, Lamina / llama.cpp |
+|---|---|---|---|---|
+| E2B | 181.4 / 239.6 | 98.0% / 98.5% / 100% | 3.3e-3 / 2.8e-3 / 5.7e-5 | 11 / 11 |
+| E4B | 125.2 / 160.3 | 96.5% / 99.5% / 99.75% | 1.9e-3 / 2.4e-3 / 6.9e-4 | 10 / 10 |
+| 12B | 77.3 / 87.1 | 98.5% / 99.0% / 100% | 2.1e-3 / 1.6e-3 / 3.8e-5 | 11 / 11 |
+| 26B-A4B | 122.7 / 160.5 | 99.5% / 98.75% / 100% | 1.4e-3 / 1.6e-3 / 5.8e-5 | 11 / 11 |
+| 31B | 37.0 / 36.6 | 99.5% / 99.25% / 100% | 6.6e-4 / 5.4e-4 / 3.5e-7 | 11 / 11 |
+
+The same answers in both engines, an option's probability within 0.015. The repositories hold no drafter; the
+12B with unsloth's QAT drafter (`--drafter`) drafted 3.37 / 3.19 / 3.72 tokens a pass on the code, thinking and edit
+requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
+
 ## Features
 
 | | llama.cpp | Strata | Lamina |

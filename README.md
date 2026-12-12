@@ -14,7 +14,8 @@ Supported models:
   [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF),
   [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and
   [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth's QAT files; the 12B's, 26B-A4B's and 31B's
-  other quants too, from Q2_K to BF16, over several GPUs where one does not hold them)
+  other quants too, from Q2_K to BF16, over several GPUs where one does not hold them; Google's own QAT Q4_0 GGUFs,
+  [`google/gemma-4-<size>-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf))
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -60,7 +61,7 @@ For Flash-Next, `--drafter` does not accept other MTP formats.
 
 Gemma 4 drafts with its MTP drafter, the `mtp-*.gguf` in unsloth's QAT repositories (Q4_0 or Q8_0): `lamina` takes
 the smallest beside the model made for it by itself (`--drafter <file>` names another, `--drafts-per-step 0` runs
-without).
+without). Google's own GGUFs come without one: `--drafter` names unsloth's for the size.
 
 Qwen4-35B-A3B drafts with its file's MTP block. RadixArk's DFlash2 drafter, `dflash-Qwen4-35B-A3B-Q8_0.gguf` in
 [unsloth's repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), can take its place (`--drafter <file>`): up
