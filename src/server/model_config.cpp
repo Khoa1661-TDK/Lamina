@@ -281,9 +281,9 @@ std::string projector_check(const std::string& path, int64_t* width) {
         if (meta_string(g, "general.architecture") != "clip" || enc == nullptr || enc->u == 0)
             return "not an image projector (a GGUF of the architecture clip with a vision encoder)";
         if (width != nullptr) *width = meta_int(g, "clip.vision.projection_dim");
-        if (const std::string type = projector_type(path); !projector_type_read(type))
+        if (const std::string type = projector_type(path); vision::projector_type_named(type) == nullptr)
             return (type.empty() ? std::string("it names no type") : "its type is " + type) +
-                   ", and the image encoder reads " + projector_types_text();
+                   ", and the image encoder reads " + vision::projector_types_text();
         return projector_refusal(path);   // (the encoder's own: its tower, the tensors it reads)
     } catch (const std::exception& e) {
         return e.what();

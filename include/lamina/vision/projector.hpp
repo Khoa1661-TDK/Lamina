@@ -4,6 +4,7 @@
 #pragma once
 
 #include "lamina/vision/encoder.hpp"
+#include "lamina/vision/projector_types.hpp"
 
 #include <array>
 #include <cstdint>
@@ -17,11 +18,6 @@ struct ggml_context;
 struct gguf_context;
 
 namespace lamina::vision {
-
-enum class ProjectorKind { qwen3vl, hy4, inkling2v, gemma4v, gemma4uv };
-
-/// Gemma 4's tokens a picture: the processor's default (max_soft_tokens) and least
-inline constexpr int kGemma4Tokens = 280, kGemma4MinTokens = 70;
 
 /// What a projector's header says, and how its pictures are sized.
 struct ProjectorParams {
@@ -42,6 +38,8 @@ struct ProjectorParams {
     float rope_theta = 10000.0f;
 
     bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
+    /// the encoder takes videos with it
+    bool video() const { return projector_type(kind).video; }
 
     /// a head's values
     int d_head() const { return n_embd_head > 0 ? n_embd_head : n_head > 0 ? n_embd / n_head : 0; }   // (0: no heads)
@@ -79,7 +77,7 @@ public:
     Projector(const Projector&) = delete;
     Projector& operator=(const Projector&) = delete;
 
-    /// The header read and checked: one of the projector types above, a tower this code computes (throws
+    /// The header read and checked: one of kProjectorTypes, a tower this code computes (throws
     /// std::runtime_error with what is wrong otherwise).  The caller's token limits go into the sizing.
     void open(const EncoderParams& params);
 
@@ -99,6 +97,11 @@ public:
     gguf_context* gguf() const { return gguf_; }
 
 private:
+    /// the clipped linears' limits (gemma4v's), refused in another type's tower
+    void read_clips();
+    /// the tensors the type's tower has and has not, as mtmd's builder reads them
+    void check_tower() const;
+
     std::string path_;
     gguf_context* gguf_ = nullptr;
     ggml_context* meta_ = nullptr;

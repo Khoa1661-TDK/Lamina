@@ -374,8 +374,11 @@ int main() {
     }
     CHECK(lamina::projector_problem(lamina::u8_str(dir / "mmproj-Q8_0.gguf"), m).empty());
     CHECK(!lamina::projector_problem(lamina::u8_str(dir / "MMPROJ-other.gguf"), m).empty());
-    CHECK(lamina::projector_problem(lamina::u8_str(dir / "mmproj-other-type.gguf"), m).find("llava_mlp") !=
-          std::string::npos);
+    {   // the type named, and the encoder's types listed
+        const std::string other = lamina::projector_problem(lamina::u8_str(dir / "mmproj-other-type.gguf"), m);
+        CHECK(other.find("llava_mlp") != std::string::npos);
+        CHECK(other.find("qwen3vl_merger, hy_v4_flash, inkling2v, gemma4v and gemma4uv") != std::string::npos);
+    }
     CHECK(!lamina::projector_problem(lamina::u8_str(dir / "model.gguf"), m).empty());
     CHECK(!lamina::projector_problem(lamina::u8_str(dir / "mmproj-broken.gguf"), m).empty());
     const std::vector<std::string> found = lamina::projectors_beside(m);
