@@ -6,6 +6,7 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/gemma4/geometry.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/env.hpp"
@@ -311,12 +312,12 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
 /// (embedding_length_out: unsloth's mtp-*.gguf); empty where none is
 std::filesystem::path find_assistant(const std::filesystem::path& model_dir, const std::string& model) {
     namespace fs = std::filesystem;
-    constexpr const char* kArch = "gemma4-assistant";
     std::error_code ec;
     int64_t width = -1;
     try {
         const GgufFile f(model);
-        if (const MetaValue* n = f.get("gemma4.embedding_length"); n != nullptr && n->is_int()) width = (int64_t) n->u;
+        if (const MetaValue* n = f.get(std::string(gemma4::kArch) + ".embedding_length"); n != nullptr && n->is_int())
+            width = (int64_t) n->u;
     } catch (const std::exception&) {
         return {};
     }
@@ -325,12 +326,14 @@ std::filesystem::path find_assistant(const std::filesystem::path& model_dir, con
     for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
         if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
         const std::uintmax_t size = e.file_size(ec);
-        if ((!best.empty() && size >= best_size) || drafter_kind(u8_str(e.path())) != DrafterKind::Gemma4Assistant)
-            continue;
+        if (!best.empty() && size >= best_size) continue;
         try {
             const GgufFile d(u8_str(e.path()));
-            const MetaValue* out = d.get(std::string(kArch) + ".embedding_length_out");
-            if (out == nullptr || !out->is_int() || (int64_t) out->u != width) continue;
+            const MetaValue* a = d.get("general.architecture");
+            const MetaValue* out = d.get(std::string(gemma4::kDraftArch) + ".embedding_length_out");
+            if (a == nullptr || a->s != gemma4::kDraftArch || out == nullptr || !out->is_int() ||
+                (int64_t) out->u != width)
+                continue;
         } catch (const std::exception&) {
             continue;
         }
@@ -414,11 +417,26 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
            draft_layer_script(cfg) + " " + into + "  (or from\n         " + kDraftLayerUrl + ")" + then;
 }
 
+namespace {
+/// the drafter file of a family's drafts' `source` beside the model in `model_dir`; empty where none is (or the source
+/// is no file)
+std::filesystem::path drafter_beside(DraftSource source, const std::filesystem::path& model_dir,
+                                     const std::string& model) {
+    switch (source) {
+        case DraftSource::kDSpark: return find_dspark(model_dir);
+        case DraftSource::kDFly2: return find_dfly(model_dir);
+        case DraftSource::kAssistant: return find_assistant(model_dir, model);
+        default: return {};
+    }
+}
+}   // namespace
+
 std::string resolve_drafter(json& cfg, const std::string& arch) {
     const lamina::DraftSource source = lamina::family_facts(arch).drafts;
-    const bool dspark = source == lamina::DraftSource::kDSpark, dfly = source == lamina::DraftSource::kDFly2,
-               assistant = source == lamina::DraftSource::kAssistant;
-    if ((!dspark && !dfly && !assistant) || !jget(cfg, "args").is_array()) return "";
+    const bool dfly = source == lamina::DraftSource::kDFly2;
+    if ((source != lamina::DraftSource::kDSpark && !dfly && source != lamina::DraftSource::kAssistant) ||
+        !jget(cfg, "args").is_array())
+        return "";
     namespace fs = std::filesystem;
     json& args = cfg["args"];
     std::error_code ec;
@@ -437,9 +455,7 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
     }
     if (!drafts) return "";
     const fs::path model_dir = fs::absolute(u8_path(model_file(cfg)), ec).parent_path().lexically_normal();
-    const fs::path found = dspark ? find_dspark(model_dir)
-                           : dfly ? find_dfly(model_dir)
-                                  : find_assistant(model_dir, model_file(cfg));
+    const fs::path found = drafter_beside(source, model_dir, model_file(cfg));
     if (found.empty()) return "";
     args.push_back(lamina::kDrafterFlag);
     args.push_back(u8_str(found.lexically_normal()));

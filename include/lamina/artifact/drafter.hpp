@@ -146,7 +146,7 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
                                                   k == DrafterKind::DFlash2 || k == DrafterKind::Gemma4Assistant) {
         d.what = k == DrafterKind::DSpark            ? "Inkling 2's DSpark"
                  : k == DrafterKind::DFlash2         ? "DFlash2, Qwen4-35B-A3B's block drafter"
-                 : k == DrafterKind::Gemma4Assistant ? "Gemma 4's drafter (gemma4-assistant)"
+                 : k == DrafterKind::Gemma4Assistant ? drafter_kind_name(k)
                                                      : "Qwen3.8-Flash-Next's draft layer";
         if (k == DrafterKind::DraftLayer) {   // or a qwen4exp model's MTP head (Qwen4-35B-A3B's)
             try {
