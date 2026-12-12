@@ -21,10 +21,13 @@ inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < 
 /// A window layer's cells: its window and a decode or verify forward's rows past it
 inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT; }
 
-/// Layer l's own K and V in FP16: a cell's (a full layer's) or its ring's (a window layer's); none where it reads
-/// another layer's cells
+/// A cell's K (or V) of layer l in FP16: its KV heads' values
+inline uint64_t kv_cell_bytes(const Geometry& g, int64_t l) { return (uint64_t) g.kv_width(l) * sizeof(uint16_t); }
+
+/// Layer l's own K and V: a cell's (a full layer's) or its ring's (a window layer's); none where it reads another
+/// layer's cells
 inline uint64_t cell_bytes(const Geometry& g, int64_t l) {
-    return l < g.n_kv_layers ? 2 * (uint64_t) g.kv_width(l) * sizeof(uint16_t) * (g.full(l) ? 1 : ring_cells(g)) : 0;
+    return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
 }
 
 /// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their

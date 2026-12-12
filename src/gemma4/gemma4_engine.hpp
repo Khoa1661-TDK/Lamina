@@ -336,6 +336,9 @@ struct Engine : Card {
     uint64_t state_bytes() const;
     bool state_out(uint8_t* host);
     bool state_in(int64_t p, const uint8_t* host);
+    /// The rings (K then V) and hlast to or from `host` in state_bytes' layout, queued on each card's stream: the end
+    /// of them in `host`
+    uint8_t* rings_copy(uint8_t* host, bool to_host);
     uint64_t kv_bytes(int64_t cells) const;
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;

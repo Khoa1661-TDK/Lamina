@@ -5,6 +5,7 @@
 
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/state_copy.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/units.hpp"
@@ -229,8 +230,9 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         const Layer& L = m->layers[li];
         if (!own_cells(li)) continue;
         const size_t s = (size_t) m->stage_of((int64_t) li);
-        if (L.full) chunk_bytes[s] += kChunkCells * 2 * (size_t) L.n_kv * L.hd * sizeof(__half);
-        else ring_bytes[s] += 2 * (size_t) L.n_kv * ring * L.hd * sizeof(__half);
+        const size_t kv = 2 * (size_t) kv_cell_bytes(g, (int64_t) li);
+        if (L.full) chunk_bytes[s] += kChunkCells * kv;
+        else ring_bytes[s] += (size_t) ring * kv;
     }
     for (int s = 0; s < S; ++s) {
         chunk_bytes[(size_t) s] += part_bytes;
@@ -457,13 +459,12 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
 }
 
 // ---- the state the conversation cache keeps: each window layer's ring (K then V), then hlast, then the logits of a
-// prompt's end and whether they are there
+// prompt's end (state_copy.hpp's record)
 uint64_t Engine::state_bytes() const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (cells[li].ring && own_cells(li))
-            b += 2ull * m->layers[li].n_kv * cells[li].cap * m->layers[li].hd * sizeof(__half);
-    return b + (uint64_t) m->g.n_embd * 4 + (uint64_t) m->g.n_vocab * 4 + 8;
+        if (cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) cells[li].cap;
+    return b + (uint64_t) m->g.n_embd * sizeof(float) + lamina::core::end_logits_bytes(m->g.n_vocab);
 }
 
 bool Engine::sync_cards() {
@@ -472,48 +473,35 @@ bool Engine::sync_cards() {
     return ok;
 }
 
-bool Engine::state_out(uint8_t* host) {
-    uint8_t* p = host;
+uint8_t* Engine::rings_copy(uint8_t* host, bool to_host) {
+    const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+    const auto copy = [&](void* cells_at, size_t n) {
+        CK(to_host ? cudaMemcpyAsync(host, cells_at, n, kind, st) : cudaMemcpyAsync(cells_at, host, n, kind, st));
+        host += n;
+    };
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
         if (!c.ring || !own_cells(li)) continue;
         use_card(m->stage_of((int64_t) li));
-        const size_t n = (size_t) m->layers[li].n_kv * c.cap * m->layers[li].hd * sizeof(__half);
-        CK(cudaMemcpyAsync(p, c.k, n, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(p + n, c.v, n, cudaMemcpyDeviceToHost, st));
-        p += 2 * n;
+        const size_t n = (size_t) kv_cell_bytes(m->g, (int64_t) li) * (size_t) c.cap;
+        copy(c.k, n);
+        copy(c.v, n);
     }
     use_card(n_cards() - 1);
-    CK(cudaMemcpyAsync(p, hlast, (size_t) m->g.n_embd * sizeof(float), cudaMemcpyDeviceToHost, st));
-    p += (size_t) m->g.n_embd * sizeof(float);
-    int64_t flag = 0;
-    if (end_logits != nullptr) {
-        std::memcpy(p, end_logits->data(), end_logits->size() * sizeof(float));
-        flag = 1;
-    }
+    copy(hlast, (size_t) m->g.n_embd * sizeof(float));
+    return host;
+}
+
+bool Engine::state_out(uint8_t* host) {
+    uint8_t* const end = rings_copy(host, true);
     if (!sync_cards()) throw lamina::core::Fatal{1};
-    std::memcpy(p + (size_t) m->g.n_vocab * sizeof(float), &flag, sizeof(flag));
+    lamina::core::end_logits_out(end, end_logits, m->g.n_vocab);
     return true;
 }
 
 bool Engine::state_in(int64_t p_at, const uint8_t* host) {
-    const uint8_t* p = host;
-    for (size_t li = 0; li < m->layers.size(); ++li) {
-        const LayerCells& c = cells[li];
-        if (!c.ring || !own_cells(li)) continue;
-        use_card(m->stage_of((int64_t) li));
-        const size_t n = (size_t) m->layers[li].n_kv * c.cap * m->layers[li].hd * sizeof(__half);
-        CK(cudaMemcpyAsync(c.k, p, n, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(c.v, p + n, n, cudaMemcpyHostToDevice, st));
-        p += 2 * n;
-    }
-    use_card(n_cards() - 1);
-    CK(cudaMemcpyAsync(hlast, p, (size_t) m->g.n_embd * sizeof(float), cudaMemcpyHostToDevice, st));
-    p += (size_t) m->g.n_embd * sizeof(float);
-    int64_t flag = 0;
-    std::memcpy(&flag, p + (size_t) m->g.n_vocab * sizeof(float), sizeof(flag));
-    logits_held = flag != 0;
-    if (logits_held) held_logits.assign((const float*) p, (const float*) p + m->g.n_vocab);
+    const uint8_t* const end = rings_copy(const_cast<uint8_t*>(host), false);   // (read alone)
+    logits_held = lamina::core::end_logits_in(end, m->g.n_vocab, held_logits);
     if (!sync_cards()) throw lamina::core::Fatal{1};
     pos = p_at;
     return true;
@@ -523,8 +511,7 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
 uint64_t Engine::kv_bytes(int64_t n) const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (!cells[li].ring && own_cells(li))
-            b += 2ull * m->layers[li].n_kv * (uint64_t) n * m->layers[li].hd * sizeof(__half);
+        if (!cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) n;
     return b;
 }
 
@@ -535,16 +522,10 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
         if (c.ring || !own_cells(li)) continue;
         use_card(m->stage_of((int64_t) li));
         const Layer& L = m->layers[li];
-        const size_t cell = (size_t) L.hd * sizeof(__half), row = (size_t) c.cap * cell, w = (size_t) (hi - lo) * cell,
-                     mine = (size_t) (held - lo) * cell;
-        for (__half* d : {c.k, c.v}) {
-            uint8_t* const at = reinterpret_cast<uint8_t*>(d) + (size_t) lo * cell;
-            if (w > 0)
-                ok = ok && lamina::core::soft(
-                               to_host ? cudaMemcpy2DAsync(host, mine, at, row, w, L.n_kv, cudaMemcpyDeviceToHost, st)
-                                       : cudaMemcpy2DAsync(at, row, host, mine, w, L.n_kv, cudaMemcpyHostToDevice, st));
-            host += (size_t) L.n_kv * mine;
-        }
+        const size_t cell = (size_t) L.hd * sizeof(__half);
+        for (__half* d : {c.k, c.v})
+            ok = ok &&
+                 lamina::core::kv_rows_copy(d, (size_t) L.n_kv, (size_t) c.cap, cell, lo, hi, held, host, to_host, st);
     }
     return sync_cards() && ok;
 }
@@ -553,10 +534,7 @@ void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, 
     for (size_t li = 0; li < m->layers.size(); ++li) {
         if (cells[li].ring || !own_cells(li)) continue;
         const Layer& L = m->layers[li];
-        const size_t cell = (size_t) L.hd * sizeof(__half), w = (size_t) (hi - lo) * cell, mine = (size_t) held * cell;
-        for (int r = 0; r < 2 * L.n_kv; ++r) std::memcpy(out + (size_t) r * w, copy + (size_t) r * mine + lo * cell, w);
-        out += (size_t) 2 * L.n_kv * w;
-        copy += (size_t) 2 * L.n_kv * mine;
+        lamina::core::kv_rows_pack(copy, (size_t) 2 * L.n_kv, (size_t) L.hd * sizeof(__half), lo, hi, held, out);
     }
 }
 

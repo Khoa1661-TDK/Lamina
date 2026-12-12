@@ -28,6 +28,7 @@
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/state_copy.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/hy4/engine.hpp"
 #include "lamina/hy4/geometry.hpp"
@@ -394,7 +395,7 @@ struct Engine {
     // logits.
     size_t snap_bytes() const;
     /// A checkpoint's buffer: the snapshot's bytes, a 16-byte header (whether its logits follow), the logits
-    size_t ckpt_bytes() const { return snap_bytes() + 16 + (size_t) m->g.n_vocab * 4; }
+    size_t ckpt_bytes() const { return snap_bytes() + lamina::core::end_logits_bytes(m->g.n_vocab); }
     const std::vector<float>* end_logits = nullptr;   // a prompt end's logits, for the checkpoint state_out writes then
     std::vector<float> held_logits;                   // a prompt end's, back from its checkpoint (state_in)
     bool logits_held = false;

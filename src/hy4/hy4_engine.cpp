@@ -3,6 +3,7 @@
 // part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers; Engram's hash.
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/state_copy.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
 namespace lamina::hy4 {
@@ -630,9 +631,6 @@ size_t Engine::snap_bytes() const {
 }
 
 bool Engine::state_out(uint8_t* host) {
-    const size_t sb = snap_bytes();
-    int32_t* const head = reinterpret_cast<int32_t*>(host + sb);
-    head[0] = 0;
     size_t at = 0;
     for (const Layer& l : cl) {
         if (l.swa) {
@@ -648,10 +646,7 @@ bool Engine::state_out(uint8_t* host) {
     }
     if (hring) CK(cudaMemcpyAsync(host + at, hring, (size_t) kHRing * m->g.n_embd * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    if (end_logits != nullptr && end_logits->size() == (size_t) m->g.n_vocab) {
-        std::memcpy(host + sb + 16, end_logits->data(), end_logits->size() * 4);
-        head[0] = 1;
-    }
+    lamina::core::end_logits_out(host + snap_bytes(), end_logits, m->g.n_vocab);
     return true;
 }
 
@@ -671,11 +666,7 @@ bool Engine::state_in(int64_t p, const uint8_t* host) {
     }
     if (hring) CK(cudaMemcpyAsync(hring, host + at, (size_t) kHRing * m->g.n_embd * 4, cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
-    logits_held = reinterpret_cast<const int32_t*>(host + snap_bytes())[0] == 1;
-    if (logits_held) {
-        held_logits.resize((size_t) m->g.n_vocab);
-        std::memcpy(held_logits.data(), host + snap_bytes() + 16, held_logits.size() * 4);
-    }
+    logits_held = lamina::core::end_logits_in(host + snap_bytes(), m->g.n_vocab, held_logits);
     seq.resize((size_t) p);   // (the tokens: the request's, set once the cache has chosen)
     snap_base = -1;           // DFly's picks are not a checkpoint's
     return true;
