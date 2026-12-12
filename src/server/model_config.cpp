@@ -298,12 +298,16 @@ std::string projector_problem(const std::string& path, const ModelFacts& m) {
     return "";
 }
 
+bool projector_name(const std::string& name) {
+    const std::string n = lower(name);
+    return n.find("mmproj") != std::string::npos && ends_with(n, ".gguf");
+}
+
 std::vector<std::string> projectors_beside(const ModelFacts& m) {
     std::vector<std::pair<uintmax_t, std::string>> found;
     std::error_code ec;
     for (fs::directory_iterator it(u8_path(m.path).parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = lower(u8_str(it->path().filename()));
-        if (!starts_with(name, "mmproj") || !ends_with(name, ".gguf") || !it->is_regular_file(ec)) continue;
+        if (!projector_name(u8_str(it->path().filename())) || !it->is_regular_file(ec)) continue;
         const std::string p = u8_str(it->path().lexically_normal());
         if (projector_problem(p, m).empty()) found.emplace_back(it->file_size(ec), p);
     }
@@ -357,7 +361,7 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
             throw ConfigError("--mmproj " + o.mmproj + ": " + why);
         if (!vision_built()) throw ConfigError("--mmproj " + o.mmproj + ": " + vision_not_built());
     } else if (const std::vector<std::string> found = projectors_beside(m); found.empty()) {
-        why_not = "no image projector made for it (mmproj*.gguf) beside the model; --mmproj names one";
+        why_not = "no image projector made for it (a GGUF named *mmproj*) beside the model; --mmproj names one";
     } else if (!vision_built()) {
         why_not = vision_not_built();
     } else {
@@ -1138,7 +1142,7 @@ void ModelReport::mtp_drafts() {
 void ModelReport::pictures() {
     const json& v = jget(c, "vision");
     if (!v.is_object()) {
-        // why: none asked for, none built, or the projectors beside the model (mmproj*.gguf) and why each is none the
+        // why: none asked for, none built, or the projectors beside the model (projector_name) and why each is none the
         // start would take
         std::string why;
         if (v.is_boolean() && !v.get<bool>()) {
@@ -1151,13 +1155,12 @@ void ModelReport::pictures() {
             for (fs::directory_iterator it(u8_path(m.path).parent_path(), ec), end; !ec && it != end;
                  it.increment(ec)) {
                 const std::string name = u8_str(it->path().filename());
-                if (!starts_with(lower(name), "mmproj") || !ends_with(lower(name), ".gguf") || !it->is_regular_file(ec))
-                    continue;
+                if (!projector_name(name) || !it->is_regular_file(ec)) continue;
                 if (const std::string p = projector_problem(u8_str(it->path()), m); p.empty()) usable = true;
                 else why += (why.empty() ? "" : "; ") + name + ": " + p;
             }
             if (usable) why = "the config names no projector; --mmproj names one";
-            else if (why.empty()) why = "no image projector, an mmproj*.gguf made for the model, beside it";
+            else if (why.empty()) why = "no image projector made for the model (a GGUF named *mmproj*) beside it";
         }
         say("  pictures: off (" + why + ")");
         return;

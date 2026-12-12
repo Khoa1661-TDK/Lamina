@@ -82,7 +82,10 @@ std::string gpu_spec(const GpuInfo& g, const std::vector<GpuInfo>& gpus);
 std::string projector_check(const std::string& path, int64_t* width = nullptr);
 /// "" when `path` is an image projector made for `m` (projector_check, and its width m's), else why not
 std::string projector_problem(const std::string& path, const ModelFacts& m);
-/// The projectors made for `m` in its folder (mmproj*.gguf), the smallest first: the CPU encodes a Q8_0 one sooner
+/// A file name an image projector may have: a GGUF whose name holds "mmproj", any case (unsloth's mmproj-F16.gguf,
+/// Google's gemma-4-31B-it-mmproj.gguf), as llama.cpp finds one
+bool projector_name(const std::string& name);
+/// The projectors made for `m` in its folder (projector_name), the smallest first: the CPU encodes a Q8_0 one sooner
 /// than an F16 one, and that one sooner than F32
 std::vector<std::string> projectors_beside(const ModelFacts& m);
 

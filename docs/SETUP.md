@@ -102,7 +102,7 @@ The server builds a config for the file and says in its window what it took:
   among them, the others its tiers).
 - **Flash-Next's draft layer**, `Lamina-Qwen3.8-Flash-Next-MTP.gguf`, beside the model, else beside the server
   ([the README](../README.md#mtp)).
-- **Pictures**: an image projector made for the model beside it (an `mmproj*.gguf` whose width is the model's; of
+- **Pictures**: an image projector made for the model beside it (a `*mmproj*.gguf` whose width is the model's; of
   several the smallest; Qwen3.6's and Qwen3.8-27B's repositories have theirs, `mmproj-F16.gguf`), read by the
   server's image encoder on the engine's main GPU, in VRAM it borrows from the engine for each new picture and gives
   back (the presets' `"gpu": true` and `"lend": true`). The encoder keeps no VRAM between pictures, so the GPUs hold

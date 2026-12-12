@@ -76,7 +76,7 @@ const std::vector<Param> kParams = {
 
     {"", "", "", K::Str, "", "Vision"},
     {"--mmproj", "", "vision.mmproj", K::Path, "FILE",
-     "the image projector (with -m: a matching mmproj*.gguf beside the model)"},
+     "the image projector (with -m: a matching *mmproj*.gguf beside the model)"},
     {"--no-mmproj", "", "vision", K::Off, "", "no pictures"},
     {"--vision-gpu", "", "vision.gpu", K::Bool, "",
      "run the image encoder on a GPU (with -m: on; --no-vision-gpu: use the CPU)"},

@@ -63,7 +63,7 @@ concise command reference, and return here for defaults and trade-offs.
 
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
-| `--mmproj FILE` | `vision.mmproj` | with `-m`: the `mmproj*.gguf` made for the model beside it | The image projector: pictures on ([USING.md](USING.md#pictures)). |
+| `--mmproj FILE` | `vision.mmproj` | with `-m`: the `*mmproj*.gguf` made for the model beside it | The image projector: pictures on ([USING.md](USING.md#pictures)). |
 | `--no-mmproj` | `vision` (`false`) | | No pictures. |
 | `--vision-gpu` | `vision.gpu` | on with `-m` | Run the image encoder on a GPU. `--no-vision-gpu` uses the CPU and is much slower. |
 | `--vision-cuda-device UUID` | `vision.cuda_device` | with `lend`, the engine's main GPU; else the card with the least VRAM that drives no display | The encoder's GPU (`nvidia-smi -L` lists the UUIDs). |
