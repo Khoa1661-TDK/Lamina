@@ -420,6 +420,47 @@ void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_m
                  (double) generated / (gen_ms / 1000.0), tail.c_str());
 }
 
+std::string lend_refusal(const std::string& line, bool in_process, bool out, long long& dev,
+                         unsigned long long& bytes) {
+    if (std::sscanf(std::string(proto::fields_of(line, proto::kLend)).c_str(), "%lld %llu", &dev, &bytes) != 2 ||
+        bytes == 0)
+        return "expected LEND <device> <bytes>";
+    if (!in_process) return "a loan is memory of the engine's own process";
+    if (out) return "a loan is out already";
+    return {};
+}
+
+void print_lent(const void* base, unsigned long long bytes, long long a, long long b, const std::string& words) {
+    serve_print("%.*s %llu %llu %lld %lld%s%s\n", (int) proto::kLent.size(), proto::kLent.data(),
+                (unsigned long long) (uintptr_t) base, bytes, a, b, words.empty() ? "" : " ", words.c_str());
+}
+
+void print_no_loan(const std::string& why) {
+    serve_print("%.*s %.*s%s\n", (int) proto::kErr.size(), proto::kErr.data(), (int) proto::kNoLoan.size(),
+                proto::kNoLoan.data(), why.c_str());
+}
+
+int serve_lines(ServeInput& in, const ServeLines& h) {
+    for (;;) {
+        std::string line;
+        if (!in.next(line, h.idle)) return 0;
+        if (line.empty()) continue;
+        const bool geni = proto::has_fields(line, proto::kGenI);
+        if (geni || proto::has_fields(line, proto::kGen)) {
+            h.request(line, geni);
+        } else if (proto::has_fields(line, proto::kLend)) {
+            h.lend(line);
+        } else if (line == proto::kUnlend) {
+            if (h.unlend) h.unlend();
+            serve_print("%.*s\n", (int) proto::kUnlent.size(), proto::kUnlent.data());
+        } else if (line == proto::kQuit) {
+            in.quit();
+        } else {
+            serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
+        }
+    }
+}
+
 std::string drafts_tail(long long kept, long long offered) {
     return offered > 0 ? ", drafts " + std::to_string(kept) + " of " + std::to_string(offered) : std::string();
 }

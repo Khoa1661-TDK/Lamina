@@ -261,20 +261,10 @@ struct Serve {
         print_cache();
         lamina::program::ServeInput input(true);
         in = &input;
-        for (;;) {
-            std::string line;
-            if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
-            if (line.empty()) continue;
-            if (proto::has_fields(line, proto::kGen) || proto::has_fields(line, proto::kGenI)) request(line);
-            else if (proto::has_fields(line, proto::kLend))
-                serve_print("ERR %.*sGemma 4's engine lends no VRAM\n", (int) proto::kNoLoan.size(),
-                            proto::kNoLoan.data());
-            else if (line == proto::kUnlend) serve_print("UNLENT\n");
-            else if (line == proto::kQuit) in->quit();
-            else
-                serve_print("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> "
-                            "<id,id,...>\n");
-        }
+        return lamina::program::serve_lines(
+            input, {[this](const std::string& line, bool) { request(line); },
+                    [](const std::string&) { lamina::program::print_no_loan("Gemma 4's engine lends no VRAM"); },
+                    nullptr, [this] { return cache && cache->write_ahead(); }});
     }
 };
 

@@ -438,13 +438,8 @@ bool ServeLoop::loan_line(const std::string& line) {
     if (proto::has_fields(line, proto::kLend)) {
         long long dev = -1;
         unsigned long long bytes = 0;
-        std::string why;
-        if (std::sscanf(line.c_str() + 5, "%lld %llu", &dev, &bytes) != 2 || bytes == 0) {
-            why = "expected LEND <device> <bytes>";
-        } else if (!io.in_process) {
-            why = "a loan is memory of the engine's own process";
-        } else if (enc_loan.cache != nullptr) {
-            why = "a loan is out already";
+        std::string why = lamina::program::lend_refusal(line, io.in_process, enc_loan.cache != nullptr, dev, bytes);
+        if (!why.empty()) {
         } else if (srcp == nullptr) {
             why = "the experts have no arena to come back from";
         } else {
@@ -483,9 +478,9 @@ bool ServeLoop::loan_line(const std::string& line) {
             }
         }
         if (why.empty())
-            serve_print("LENT %llu %llu %lld %zu\n", (unsigned long long) (uintptr_t) enc_loan.base(),
-                        (unsigned long long) enc_loan.bytes(), (long long) enc_loan.slots(), enc_loan.lent.size());
-        else serve_print("ERR no loan: %s\n", why.c_str());
+            lamina::program::print_lent(enc_loan.base(), (unsigned long long) enc_loan.bytes(),
+                                        (long long) enc_loan.slots(), (long long) enc_loan.lent.size());
+        else lamina::program::print_no_loan(why);
         return true;
     }
     if (line == proto::kUnlend) {
@@ -517,7 +512,7 @@ int ServeLoop::request(const std::string& line) {
     err.clear();           // a stopped request's "cancelled" is stale
     const bool geni = proto::has_fields(line, proto::kGenI);
     if (!geni && !proto::has_fields(line, proto::kGen)) {
-        serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
+        serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
         return 0;
     }
     // optional keys between max_new and the ids: the sampler's (temperature=F, top_p=F, top_k=N, min_p=F,

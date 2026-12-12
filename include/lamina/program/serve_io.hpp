@@ -123,6 +123,25 @@ private:
     std::optional<platform::ConsoleQuit> console_quit_;
 };
 
+/// A LEND line's device and bytes, and the refusals every path's loan starts with (a malformed line, a loan out of the
+/// engine's process - `in_process` - or one while another is out - `out`): "" where the path's own checks come next,
+/// else why not
+std::string lend_refusal(const std::string& line, bool in_process, bool out, long long& dev, unsigned long long& bytes);
+/// A loan's answer: "LENT <address> <bytes> <a> <b>[ <words>]" (the path's counts: kLent's), or a refusal's ERR
+void print_lent(const void* base, unsigned long long bytes, long long a, long long b, const std::string& words = {});
+void print_no_loan(const std::string& why);
+
+/// A single-request serve loop's lines (the Gemma 4, Hy4-flash and Inkling 2 paths'), each as it comes: GEN and GENI
+/// to request(line, geni), LEND to lend(line), UNLEND to unlend() (where set) and its UNLENT, QUIT the input's end (the
+/// lines behind it dropped), another line an ERR; idle() while none is queued (true: work left).  0 at the input's end.
+struct ServeLines {
+    std::function<void(const std::string& line, bool geni)> request;
+    std::function<void(const std::string& line)> lend;
+    std::function<void()> unlend;
+    std::function<bool()> idle;
+};
+int serve_lines(ServeInput& in, const ServeLines& h);
+
 /// A picture of a GENI request's embeddings file: its rows (n = nx x ny) and where they start in the rows read.
 struct VisionImage {
     int64_t n, nx, ny;

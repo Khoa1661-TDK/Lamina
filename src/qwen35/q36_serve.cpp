@@ -642,14 +642,9 @@ struct Serve {
     void lend(const std::string& line) {
         long long dev = -1;
         unsigned long long bytes = 0;
-        std::string why, what;
-        if (std::sscanf(line.c_str() + 5, "%lld %llu", &dev, &bytes) != 2 || bytes == 0) {
-            why = "expected LEND <device> <bytes>";
-        } else if (!in_process) {
-            why = "a loan is memory of the engine's own process";
-        } else if (enc_at != nullptr) {
-            why = "a loan is out already";
-        } else {
+        std::string what;
+        std::string why = lamina::program::lend_refusal(line, in_process, enc_at != nullptr, dev, bytes);
+        if (why.empty()) {
             Engine* S = nullptr;
             for (Engine* e = &E; e != nullptr && S == nullptr; e = e->nxt)
                 if (e->dev == (int) dev) S = e;
@@ -686,9 +681,8 @@ struct Serve {
                 E.on();
             }
         }
-        if (why.empty())
-            serve_print("LENT %llu %llu 0 0 %s\n", (unsigned long long) (uintptr_t) enc_at, bytes, what.c_str());
-        else serve_print("ERR no loan: %s\n", why.c_str());
+        if (why.empty()) lamina::program::print_lent(enc_at, bytes, 0, 0, what);
+        else lamina::program::print_no_loan(why);
     }
     void loan_line(const std::string& line) {   // LEND <device> <bytes>, or UNLEND
         if (line == proto::kUnlend) {
@@ -797,8 +791,7 @@ struct Serve {
         r.adm = line[0] == 'B';
         r.geni = proto::has_fields(line, r.adm ? proto::kBGenI : proto::kGenI);
         if (!r.adm && !r.geni && !proto::has_fields(line, proto::kGen)) {
-            serve_print(
-                "ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+            serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
             return false;
         }
         char* p = const_cast<char*>(line.c_str()) + (r.adm ? (r.geni ? 6 : 5) : (r.geni ? 5 : 4));

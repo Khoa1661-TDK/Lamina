@@ -40,7 +40,10 @@ inline constexpr std::string_view kLent = "LENT";         // LENT <address> <byt
 inline constexpr std::string_view kUnlent = "UNLENT";     // the loan is back
 inline constexpr std::string_view kErr = "ERR";           // ERR <text>: refused, or failed
 inline constexpr std::string_view kNoLoan = "no loan: ";   // an ERR's text when a LEND is refused
-inline constexpr std::string_view kFault = "FAULT";        // FAULT <text>: a CUDA fault, the engine is gone
+// an ERR's text for a line that is no request the engine knows
+inline constexpr std::string_view kExpectedGen =
+    "expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [key=value ...] <file> <id,id,...>";
+inline constexpr std::string_view kFault = "FAULT";   // FAULT <text>: a CUDA fault, the engine is gone
 
 /// DONE's fields by position (print_done): the tokens generated, the prompt's tokens, its and the answer's
 /// milliseconds, the finish word, the drafts accepted and offered, the prompt's tokens reused, the expert caches' hits

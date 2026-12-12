@@ -301,14 +301,9 @@ struct Serve {
     void lend(const std::string& line, bool in_process) {
         long long dev = -1;
         unsigned long long bytes = 0;
-        std::string why;
         const int64_t before = E.n_held;
-        if (std::sscanf(line.c_str() + 5, "%lld %llu", &dev, &bytes) != 2 || bytes == 0) {
-            why = "expected LEND <device> <bytes>";
-        } else if (!in_process) {
-            why = "a loan is memory of the engine's own process";
-        } else if (enc_vm) {
-            why = "a loan is out already";
+        std::string why = lamina::program::lend_refusal(line, in_process, enc_vm != nullptr, dev, bytes);
+        if (!why.empty()) {
         } else if (dev != E.main_dev) {
             why = "Inkling 2's engine lends on its own GPU alone (GPU " + std::to_string(E.main_dev) + ")";
         } else if (!lamina::core::vmm_available()) {
@@ -329,10 +324,10 @@ struct Serve {
         }
         if (why.empty()) {
             const long long out = (long long) (before - E.n_held);
-            serve_print("LENT %llu %llu %lld %lld\n", (unsigned long long) (uintptr_t) enc_vm->base(),
-                        (unsigned long long) enc_vm->chunks() * lamina::core::vmm_granularity(), out, out);
+            lamina::program::print_lent(
+                enc_vm->base(), (unsigned long long) enc_vm->chunks() * lamina::core::vmm_granularity(), out, out);
         } else {
-            serve_print("ERR no loan: %s\n", why.c_str());
+            lamina::program::print_no_loan(why);
         }
     }
 
@@ -626,27 +621,10 @@ struct Serve {
         // next token).  In-process the host handles it.
         lamina::program::ServeInput input(true);
         in = &input;
-        for (;;) {
-            std::string line;
-            if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
-            if (line.empty()) continue;
-            if (proto::has_fields(line, proto::kGen)) {
-                request(line, false);
-            } else if (proto::has_fields(line, proto::kGenI)) {
-                request(line, true);
-            } else if (proto::has_fields(line, proto::kLend)) {
-                lend(line, io.in_process);
-            } else if (line == proto::kUnlend) {
-                enc_back();
-                serve_print("UNLENT\n");
-            } else if (line == proto::kQuit) {
-                in->quit();
-            } else {
-                serve_print(
-                    "ERR expected: GEN <max_new> [key=value ...] <id,id,...>, or GENI <max_new> [key=value ...] "
-                    "<file> <id,id,...>\n");
-            }
-        }
+        return lamina::program::serve_lines(input,
+                                            {[this](const std::string& line, bool geni) { request(line, geni); },
+                                             [&](const std::string& line) { lend(line, io.in_process); },
+                                             [this] { enc_back(); }, [this] { return cache && cache->write_ahead(); }});
     }
 };
 
