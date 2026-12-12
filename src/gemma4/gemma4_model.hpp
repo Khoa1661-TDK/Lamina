@@ -13,6 +13,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -50,6 +51,8 @@ struct Layer {
     // the per-layer input (E2B, E4B): x += rms(ple_proj(gelu(ple_gate x) * the layer's input)) * ple_norm
     Mat ple_gate, ple_proj;
     const float* ple_norm = nullptr;
+    /// its dense matrices (the experts aside); a missing one's d null
+    std::array<const Mat*, 9> mats() const { return {&wq, &wk, &wv, &wo, &gate, &up, &down, &ple_gate, &ple_proj}; }
 };
 
 /// The drafter (gemma4-assistant: the model's MTP drafter): its layers attend the model's cells

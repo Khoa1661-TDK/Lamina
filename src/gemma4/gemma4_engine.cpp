@@ -29,7 +29,7 @@ bool mmq_takes(const Model& m) {
     };
     if (!ok(m.ple_model)) return false;
     for (const Layer& L : m.layers) {
-        for (const Mat* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down, &L.ple_gate, &L.ple_proj})
+        for (const Mat* w : L.mats())
             if (!ok(*w)) return false;
         if (L.experts != nullptr && L.gl.gu_type != lamina::GgmlType::BF16 &&   // (BF16's: experts_gemm)
             !(MMQ::supported(L.gl.gu_type) && MMQ::supported(L.gl.d_type) &&
@@ -42,7 +42,7 @@ bool mmq_takes(const Model& m) {
 /// A matrix of the model's or the drafter's is F16 or BF16
 bool has_float_matrix(const Model& m) {
     auto any = [](const Layer& L) {
-        for (const Mat* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down, &L.ple_gate, &L.ple_proj})
+        for (const Mat* w : L.mats())
             if (w->d != nullptr && float_matrix(*w)) return true;
         return false;
     };
