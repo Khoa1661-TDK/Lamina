@@ -29,108 +29,153 @@ bool mmq_takes(const Model& m) {
     return true;
 }
 
-void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) {
+namespace {
+
+constexpr size_t kAllocGrain = 2u << 20;   // cudaMalloc's granularity: a counted buffer's bytes rounded up to it
+
+/// The widest rows the model's layers and the drafter's take
+struct Widths {
+    size_t q = 0, kv = 0, kv_swa = 0, ff = 0, hd = 0, in = 0;
+};
+Widths widths(const Model& m) {
+    Widths w;
+    for (const Layer& L : m.layers) {
+        w.q = std::max(w.q, (size_t) L.n_head * L.hd);
+        w.kv = std::max(w.kv, (size_t) L.n_kv * L.hd);
+        if (!L.full) w.kv_swa = std::max(w.kv_swa, (size_t) L.n_kv * L.hd);
+        w.ff = std::max(w.ff, (size_t) L.gate.n_out);
+        w.hd = std::max(w.hd, (size_t) L.hd);
+    }
+    for (const Layer& L : m.drafter.layers) {
+        w.q = std::max(w.q, (size_t) L.n_head * L.hd);
+        w.ff = std::max(w.ff, (size_t) L.gate.n_out);
+    }
+    w.in = std::max({(size_t) m.g.n_embd * 2, w.q, w.ff});   // (the drafter's input: two rows' width)
+    return w;
+}
+
+/// Engine::row_buffers' passes: the bytes the buffers would take, or the buffers allocated and zeroed
+struct CountBytes {
+    size_t bytes = 0;
+    void add(size_t b) { bytes += (std::max<size_t>(b, 256) + kAllocGrain - 1) / kAllocGrain * kAllocGrain; }
+    template <class T> void operator()(T*& /*p*/, size_t n) { add(n * sizeof(T)); }
+    void operator()(void*& /*p*/, size_t n) { add(n); }
+};
+struct AllocZero {
+    template <class T> void operator()(T*& p, size_t n) { p = dzero<T>(n); }
+    void operator()(void*& p, size_t n) { p = dzero<uint8_t>(n); }
+};
+
+}   // namespace
+
+template <class Take> void Engine::row_buffers(int T, Take& take) {
+    const Geometry& g = m->g;
+    const Widths w = widths(*m);
+    const size_t t = (size_t) T, N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, g.top_k), ne = t * Kp;
+    for (float** b : {&x, &h, &h2, &ri, &o, &mlp, &moe, &hfin}) take(*b, t * N);
+    for (float** b : {&qp, &qr, &att}) take(*b, t * w.q);
+    for (float** b : {&kp, &vp}) take(*b, t * w.kv);
+    for (float** b : {&fg, &fu}) take(*b, t * w.ff);
+    take(xq, K::native_q8_1_bytes((int) w.in, 1) * t);   // (a chunk's rows on the MMVQ too)
+    take(tok_pos, t + 1);
+    if (g.moe()) {
+        take(lg_r, t * (size_t) g.n_expert);
+        take(erows, ne * N);
+        take(ewts, ne);
+        for (int32_t** b : {&ids, &ent_dst, &ent_tok}) take(*b, ne);
+        take(grp_ptr, ne + 1);
+        take(grp_start, ne + 1);
+    }
+    if (T <= kMaxT) return;
+    // a prompt chunk's: the window layers' own K and V, MMQ's images and the experts' rows
+    take(sk, t * w.kv_swa);
+    take(sv, t * w.kv_swa);
+    if (!use_mmq) return;
+    take(mq_x, std::max(MMQ::q8_bytes(T, (int64_t) w.in), g.moe() ? MMQ::q8_bytes((int64_t) ne, (int64_t) N) : 0));
+    if (!g.moe()) return;
+    const size_t FE = (size_t) g.n_ff_exp;
+    ident_rows = MMQ::ids_table_rows((int64_t) ne);
+    take(ident, (size_t) ident_rows);
+    take(rinv, ne);
+    take(mq_gu, ne * 2 * FE);
+    take(mq_h, ne * FE);
+    take(mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE));
+    gscr.bytes = K::gemm_scratch_bytes((int64_t) T, (int) g.n_expert);
+    if (gscr.bytes > 0) take(gscr.p, gscr.bytes);
+}
+
+void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, uint64_t reserve) {
     m = &model;
     const Geometry& g = m->g;
+    const Widths w = widths(*m);
     st = lamina::core::stream_new();
     tmax = std::max(kMaxT, prefill);   // (a picture's rows in one chunk: one more than --prefill's needs it raised)
     ring = g.n_swa + kMaxT;
     chunks_swa = (int) ((ring + kSwaChunkCells - 1) / kSwaChunkCells) + 1;
-    const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
-    size_t q_w = 0, kv_w = 0, kv_swa = 0, ff = 0, hd_most = 0;
-    for (const Layer& L : m->layers) {
-        q_w = std::max(q_w, (size_t) L.n_head * L.hd);
-        kv_w = std::max(kv_w, (size_t) L.n_kv * L.hd);
-        if (!L.full) kv_swa = std::max(kv_swa, (size_t) L.n_kv * L.hd);
-        ff = std::max(ff, (size_t) L.gate.n_out);
-        hd_most = std::max(hd_most, (size_t) L.hd);
-    }
-    const Drafter& D = m->drafter;
-    for (const Layer& L : D.layers) {
-        q_w = std::max(q_w, (size_t) L.n_head * L.hd);
-        ff = std::max(ff, (size_t) L.gate.n_out);
-    }
-    const size_t Kp = (size_t) std::max<int64_t>(1, g.top_k);
-    for (float** b : {&x, &h, &h2, &ri, &o, &mlp, &moe, &hfin}) *b = dzero<float>(T * N);
-    qp = dzero<float>(T * q_w);
-    qr = dzero<float>(T * q_w);
-    att = dzero<float>(T * q_w);
-    kp = dzero<float>(T * kv_w);
-    vp = dzero<float>(T * kv_w);
-    fg = dzero<float>(T * ff);
-    fu = dzero<float>(T * ff);
+    const size_t N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, g.top_k);
+    use_mmq = tmax > kMaxT && mmq_takes(*m);
     hlast = dzero<float>(N);
     logits = dzero<float>((size_t) kMaxT * g.n_vocab);
-    const int max_in = (int) std::max({N * 2, q_w, ff});                   // (the drafter's input: two rows' width)
-    CK(lamina::core::dmalloc(&xq, K::native_q8_1_bytes(max_in, 1) * T));   // (a chunk's rows on the MMVQ too)
-    CK(lamina::core::dmalloc(&xil, K::native_q8_1_il_bytes(max_in, kMaxT)));
-    tok_pos = dzero<int32_t>(T + 1);
-    pos0 = tok_pos;
-    tok = tok_pos + 1;
+    CK(lamina::core::dmalloc(&xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
     pick = dzero<int32_t>(kMaxT);
-    CK(lamina::core::hmalloc(&hpin, (T + 1) * 4, cudaHostAllocDefault));
     argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
     if (g.moe()) {
-        lg_r = dzero<float>(T * (size_t) g.n_expert);
-        erows = dzero<float>(T * Kp * N);
-        ewts = dzero<float>(T * Kp);
-        ids = dzero<int32_t>(T * Kp);
-        grp_ptr = dzero<unsigned long long>(T * Kp + 1);
-        grp_start = dzero<int32_t>(T * Kp + 1);
         n_groups = dzero<int32_t>(1);
-        ent_dst = dzero<int32_t>(T * Kp);
-        ent_tok = dzero<int32_t>(T * Kp);
         CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
     }
-    if (tmax > kMaxT) {   // a prompt chunk's: the window layers' own K and V, MMQ's images and the experts' rows
-        sk = dzero<__half>(T * kv_swa);
-        sv = dzero<__half>(T * kv_swa);
-        use_mmq = mmq_takes(*m);
-        const size_t FE = (size_t) g.n_ff_exp, ne = T * Kp;
-        if (use_mmq) {
-            mctx = std::make_unique<MMQ::Context>();
-            CK(lamina::core::dmalloc(&mq_x, std::max(MMQ::q8_bytes((int64_t) T, max_in),
-                                                     g.moe() ? MMQ::q8_bytes((int64_t) ne, (int64_t) N) : 0)));
-        }
-        if (use_mmq && g.moe()) {
-            const int E = (int) g.n_expert;
-            rcnt = dzero<int32_t>((size_t) E);
-            rcur = dzero<int32_t>((size_t) E);
-            rbounds = dzero<int32_t>((size_t) E + 1);
-            rmax = dzero<int32_t>(1);
-            ident_rows = MMQ::ids_table_rows((int64_t) ne);
-            ident = dzero<int32_t>((size_t) ident_rows);
-            rinv = dzero<int32_t>(ne);
-            CK(lamina::core::hmalloc(&hroute, ((size_t) E + 2) * 4, cudaHostAllocDefault));
-            mq_gu = dzero<float>(ne * 2 * FE);
-            mq_h = dzero<float>(ne * FE);
-            CK(lamina::core::dmalloc(&mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE)));
-            gscr.bytes = K::gemm_scratch_bytes((int64_t) T, E);
-            if (gscr.bytes > 0) gscr.p = dzero<uint8_t>(gscr.bytes);
-            CK(cudaDeviceSynchronize());   // (ident's memset, on the legacy stream, before the iota on st)
-            MMQ::iota(ident, ident_rows, st);
-        }
-        std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
-                     use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)");
+    if (use_mmq) mctx = std::make_unique<MMQ::Context>();
+    if (use_mmq && g.moe()) {
+        const int E = (int) g.n_expert;
+        rcnt = dzero<int32_t>((size_t) E);
+        rcur = dzero<int32_t>((size_t) E);
+        rbounds = dzero<int32_t>((size_t) E + 1);
+        rmax = dzero<int32_t>(1);
+        CK(lamina::core::hmalloc(&hroute, ((size_t) E + 2) * 4, cudaHostAllocDefault));
     }
-    // the context: --max-context's, else what the free VRAM above the reserve holds, up to the trained context (a
-    // chunk's cells are the full layers' K and V and the decode attention's partials over it)
-    size_t cell_bytes = 0;
+    // the context's bytes: a full layer's cells and the decode attention's partials over them, a chunk of cells at a
+    // time; the window layers' rings
+    size_t cell_bytes = 0, ring_bytes = 0;
     for (const Layer& L : m->layers)
         if (L.full) cell_bytes += 2 * (size_t) L.n_kv * L.hd * sizeof(__half);
-    const size_t part_bytes = (size_t) kMaxT * g.n_head * (hd_most + 2) * sizeof(float);   // (a chunk's)
-    if (max_ctx <= 0) {
+        else ring_bytes += 2 * (size_t) L.n_kv * ring * L.hd * sizeof(__half);
+    const size_t part_bytes = (size_t) kMaxT * g.n_head * (w.hd + 2) * sizeof(float),
+                 chunk_bytes = kChunkCells * cell_bytes + part_bytes;
+    ring_bytes += (size_t) chunks_swa * part_bytes;
+    auto free_vram = [] {
         size_t fr = 0, tot = 0;
         CK(cudaDeviceSynchronize());
         CK(lamina::core::device_mem_info(&fr, &tot));
-        const size_t ring_bytes = [&] {
-            size_t b = (size_t) chunks_swa * part_bytes;
-            for (const Layer& L : m->layers)
-                if (!L.full) b += 2 * (size_t) L.n_kv * ring * L.hd * sizeof(__half);
-            return b;
-        }();
-        const size_t room = fr > reserve + ring_bytes ? fr - reserve - ring_bytes : 0;
-        max_ctx = std::min<int64_t>(g.n_ctx, (int64_t) (room / (kChunkCells * cell_bytes + part_bytes)) * kChunkCells);
+        return fr;
+    };
+    // a prompt chunk's rows double up to prefill_max while the VRAM above the reserve still holds the whole context
+    // (--max-context's, else the trained) beside their buffers: on a card the context leaves room on
+    if (use_mmq && prefill_max > tmax) {
+        const int64_t cap = max_ctx > 0 ? max_ctx : g.n_ctx;
+        const size_t keep = reserve + ring_bytes + (size_t) ((cap + kChunkCells - 1) / kChunkCells) * chunk_bytes,
+                     fr = free_vram();
+        for (int t = tmax * 2; t <= prefill_max; t *= 2) {
+            CountBytes c;
+            row_buffers(t, c);
+            if (fr < keep + c.bytes) break;
+            tmax = t;
+        }
+    }
+    AllocZero alloc;
+    row_buffers(tmax, alloc);
+    pos0 = tok_pos;
+    tok = tok_pos + 1;
+    CK(lamina::core::hmalloc(&hpin, ((size_t) tmax + 1) * 4, cudaHostAllocDefault));
+    if (use_mmq && g.moe()) {
+        CK(cudaDeviceSynchronize());   // (ident's memset, on the legacy stream, before the iota on st)
+        MMQ::iota(ident, ident_rows, st);
+    }
+    if (tmax > kMaxT)
+        std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
+                     use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)");
+    // the context: --max-context's, else what the free VRAM above the reserve holds, up to the trained context
+    if (max_ctx <= 0) {
+        const size_t fr = free_vram(), room = fr > reserve + ring_bytes ? fr - reserve - ring_bytes : 0;
+        max_ctx = std::min<int64_t>(g.n_ctx, (int64_t) (room / chunk_bytes) * kChunkCells);
         if (max_ctx < kChunkCells) {
             std::fprintf(stderr,
                          "lamina: the free VRAM (%.2f GiB above the %.2f GiB reserve) holds no context's cells "
@@ -147,7 +192,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) 
     }
     // the decode attention's partials: a window's rows' heads over the most chunks
     const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);
-    pacc = dzero<float>(parts * hd_most);
+    pacc = dzero<float>(parts * w.hd);
     pm = dzero<float>(parts);
     pl = dzero<float>(parts);
     // the cells: a full layer's over the context, a window layer's ring
@@ -161,7 +206,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) 
         c.k = dzero<__half>(n);
         c.v = dzero<__half>(n);
     }
-    if (D.on) {
+    if (const Drafter& D = m->drafter; D.on) {
         const size_t DN = (size_t) D.g.n_embd;
         d_x = dzero<float>(DN);
         d_hn = dzero<float>(DN);

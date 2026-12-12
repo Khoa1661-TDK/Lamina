@@ -309,15 +309,18 @@ struct Serve {
 };
 
 // ------------------------------------------------------------------------------------------------ the command line
-constexpr int kPrefillRows = 1024;   // --prefill's default: the rows a prompt chunk takes
-constexpr int kDraftsPerStep = 3;    // --drafts-per-step's default with a drafter: the fastest on each size (12B, 26B,
-                                     // 31B: 182, 258, 87 tok/s against 161, 251, 79 at 2 drafts and 170, 230, 83 at 4)
+// --prefill auto (the default): a prompt chunk's rows, doubled up to the most while the VRAM holds the whole context
+// beside them (the 78K-token prompt: 12B 1,844 / 1,965 / 2,013 tok/s at 1,024 / 2,048 / 4,096 rows, 26B-A4B 3,129 /
+// 3,556 / 3,961; at 8,192 12B 1,949, 26B-A4B 4,061)
+constexpr int kPrefillRows = 1024, kPrefillMaxRows = 4096;
+constexpr int kDraftsPerStep = 3;   // --drafts-per-step's default with a drafter: the fastest on each size (12B, 26B,
+                                    // 31B: 182, 258, 87 tok/s against 161, 251, 79 at 2 drafts and 170, 230, 83 at 4)
 
 struct Args {
     std::string model, tokens, force, dump_full, emb_file, drafter, drafter_flag = lamina::kDrafterFlag;
     int64_t max_ctx = 0;               // (0: what the free VRAM holds, up to the trained context)
     std::optional<uint64_t> reserve;   // the VRAM left free (core::gpu_default_reserve's)
-    int n_gen = 64, drafts = kDraftsPerStep, prefill = kPrefillRows;
+    int n_gen = 64, drafts = kDraftsPerStep, prefill = kPrefillRows, prefill_max = kPrefillMaxRows;
     bool serve = false, graphs = true, vision = false;
     lamina::core::CacheOptions copt;
 };
@@ -347,9 +350,11 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--dump-full-logits") o.dump_full = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--no-graph") o.graphs = false;
-        else if (a == "--prefill") {   // (auto: the default)
+        else if (a == "--prefill") {   // (auto: the default; N: chunks of N rows alone)
             const std::string v = next();
-            o.prefill = v == "auto" ? kPrefillRows : std::max(0, std::atoi(v.c_str()));
+            const bool fixed = v != "auto";
+            o.prefill = fixed ? std::max(0, std::atoi(v.c_str())) : kPrefillRows;
+            o.prefill_max = fixed ? o.prefill : kPrefillMaxRows;
         } else if (a == "--vision") o.vision = true;
         else if (a == "--emb") o.emb_file = next();
         else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
@@ -486,7 +491,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     }
     int dev = 0;
     CK(cudaGetDevice(&dev));
-    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill,
+    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill, o.prefill_max,
            o.reserve.value_or(lamina::core::gpu_default_reserve(dev)));
     E.drafts = m.drafter.on ? o.drafts : 0;
     if (o.serve) {

@@ -130,8 +130,12 @@ struct Engine {
     cudaGraphExec_t gdraft = nullptr;
 
     /// The buffers and cells for `max_ctx` cells (0: what the free VRAM above `reserve` holds, up to the trained
-    /// context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's forwards)
-    void init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve);
+    /// context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's forwards), doubled up to
+    /// `prefill_max` while the VRAM holds the whole context beside them
+    void init(Model& model, int64_t max_ctx, int prefill, int prefill_max, uint64_t reserve);
+    /// The buffers a forward of T rows takes, each through take(buffer, count): CountBytes's bytes or AllocZero's
+    /// allocation (gemma4_engine.cpp)
+    template <class Take> void row_buffers(int T, Take& take);
     void reset();   // a fresh sequence
 
     /// The rows' tokens and position on the device (pinned staging)
