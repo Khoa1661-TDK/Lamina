@@ -50,11 +50,9 @@ struct Loader : lamina::core::GgufLoader {
     using GgufLoader::GgufLoader;
     Mat mat(const std::string& name) {
         const lamina::TensorInfo* t = nullptr;
-        Mat w;
-        w.d = device_room(name, jobs[current_device()], &t);
-        w.type = (int) t->type;
-        w.n_in = (int) t->shape[0];
-        w.n_out = (int) t->shape[1];
+        const uint8_t* d = device_room(name, jobs[current_device()], &t);
+        Mat w = lamina::core::mat_shape(*t);
+        w.d = d;
         bytes += lamina::tensor_payload_bytes(*t);
         return w;
     }

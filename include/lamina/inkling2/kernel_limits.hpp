@@ -37,8 +37,7 @@ inline std::string kernel_limits(const Geometry& g) {
 /// the load (inkling2_load.cpp) hold a matrix to it.
 inline std::string matrix_problem(const std::string& name, const TensorInfo& t) {
     const int type = (int) t.type, n_in = (int) t.shape[0];
-    uint64_t rows = 1;
-    for (size_t i = 1; i < t.shape.size(); ++i) rows *= t.shape[i];
+    const uint64_t rows = t.rows();
     const bool takes = type == GgmlType::BF16 ? n_in % 2 == 0
                                               : (kernels::native_mmvq_supported(type) || kernels::iq_supported(type)) &&
                                                     kernels::iq_row_bytes(type, n_in) * rows == tensor_payload_bytes(t);

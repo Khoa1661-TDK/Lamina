@@ -84,12 +84,9 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
     Mat mat(const std::string& name) {
         const lamina::TensorInfo* t = nullptr;
         const uint8_t* src = host(name, &t);
-        Mat m;
-        m.type = GgmlType::Q8_0;
-        m.n_in = (int) t->shape[0];
-        uint64_t rows = 1;
-        for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
-        m.n_out = (int) rows;
+        Mat m = lamina::core::mat_shape(*t);
+        m.type = GgmlType::Q8_0;   // (the file's, or its floats quantized below)
+        const uint64_t rows = t->rows();
         if (t->type == GgmlType::Q8_0) {
             m.d = device_room(name, jobs);
             return m;

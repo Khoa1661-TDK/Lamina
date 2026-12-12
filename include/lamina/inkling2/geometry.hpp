@@ -170,10 +170,7 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     const size_t n_file = (size_t) (g.mainline ? g.n_layers : g.n_visits());
     auto per_layer = [&](const std::string& k, std::vector<uint64_t>& out) -> std::string {
         std::vector<uint64_t> raw;
-        if (const MetaValue* v = f.get(p + k); v && v->is_num()) raw.assign(n_file, v->u);
-        else if (!f.numbers(p + k, &raw)) return bad(p + k + " is not a number or an array of numbers");
-        if (raw.size() != n_file)
-            return bad(p + k + " has " + std::to_string(raw.size()) + " values, the layout " + std::to_string(n_file));
+        if (std::string e = f.numbers_or_one(p + k, n_file, raw); !e.empty()) return bad(e);
         out.resize((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) out[(size_t) l] = raw[(size_t) (g.mainline ? l : g.first_visit(l))];
         // a looped layer is one layer: its visits say the same

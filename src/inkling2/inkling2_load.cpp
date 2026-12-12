@@ -111,12 +111,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
     /// a matrix [n_in, n_out] in its GGUF blocks on the device: a format native_mmvq or iq_mmvq reads, or BF16
     Mat mat(const std::string& name) {
         const lamina::TensorInfo* t = find(name);
-        Mat m;
-        m.type = (int) t->type;
-        m.n_in = (int) t->shape[0];
-        uint64_t rows = 1;
-        for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
-        m.n_out = (int) rows;
+        Mat m = lamina::core::mat_shape(*t);
         if (const std::string e = lamina::inkling2::matrix_problem(name, *t); !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             throw Fatal{1};

@@ -29,6 +29,14 @@ struct Mat {
     int type = -1;
     int n_in = 0, n_out = 0;
 };
+/// Tensor `t`'s matrix shape and type, its data not placed yet
+inline Mat mat_shape(const TensorInfo& t) {
+    Mat m;
+    m.type = (int) t.type;
+    m.n_in = (int) t.shape[0];
+    m.n_out = (int) t.rows();
+    return m;
+}
 
 /// A routed expert's stride in an array of them: `bytes` (its blob, with whatever a path keeps after it) rounded up to
 /// whole blocks of both its matrices' types (the expert kernels step from one expert to the next by blocks) and to

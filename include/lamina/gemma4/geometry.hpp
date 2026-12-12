@@ -99,14 +99,10 @@ struct DraftGeometry : Heads {
 };
 
 namespace detail {
-/// A key of one value a layer: an array of `n`, or a single number for all
+/// A key of one value a layer (GgufFile::numbers_or_one)
 inline std::string per_layer(const GgufFile& f, const std::string& key, size_t n, std::vector<int64_t>& out) {
     std::vector<uint64_t> raw;
-    if (const MetaValue* v = f.get(key); v && v->is_num()) raw.assign(n, v->u);
-    else if (!f.numbers(key, &raw)) return f.path() + ": " + key + " is missing, or not a number or numbers";
-    if (raw.size() != n)
-        return f.path() + ": " + key + " has " + std::to_string(raw.size()) + " values for " + std::to_string(n) +
-               " layers";
+    if (std::string e = f.numbers_or_one(key, n, raw); !e.empty()) return f.path() + ": " + e;
     out.assign(raw.begin(), raw.end());
     return {};
 }

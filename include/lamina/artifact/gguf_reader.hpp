@@ -67,6 +67,12 @@ struct TensorInfo {
         for (auto d : shape) n *= d;
         return n;
     }
+    /// its rows: the dimensions after the first, multiplied (a matrix's outputs)
+    uint64_t rows() const {
+        uint64_t n = 1;
+        for (size_t i = 1; i < shape.size(); ++i) n *= shape[i];
+        return n;
+    }
     /// Its dimensions as ggml counts them (ggml_n_dims): up to the last that is not 1, one at least
     uint32_t n_dims() const {
         uint32_t n = (uint32_t) shape.size();
@@ -487,6 +493,16 @@ public:
     /// A numeric array's every element, read from the mapping (MetaValue keeps short arrays' alone): integers
     /// sign-extended to 64 bits as MetaValue::u holds them, BOOL as 0 / 1, floats converted.  False when the key is
     /// missing or not an array of numbers.
+    /// A per-layer key's `n` values: an array of n numbers, or one number for every layer; "" or what is wrong
+    std::string numbers_or_one(const std::string& key, size_t n, std::vector<uint64_t>& out) const {
+        if (const MetaValue* v = get(key); v && v->is_num()) {
+            out.assign(n, v->u);
+            return {};
+        }
+        if (!numbers(key, &out)) return key + " is missing, or not a number or an array of numbers";
+        if (out.size() != n) return key + " has " + std::to_string(out.size()) + " values, not " + std::to_string(n);
+        return {};
+    }
     bool numbers(const std::string& key, std::vector<uint64_t>* ints, std::vector<double>* reals = nullptr) const {
         const MetaValue* v = get(key);
         if (v == nullptr || v->type != MetaType::ARRAY) return false;
