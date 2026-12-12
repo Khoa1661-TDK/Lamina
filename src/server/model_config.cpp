@@ -620,6 +620,7 @@ private:
     void layered();
     bool qwen_room();
     void read_kept();
+    void read_encoder(bool lends);
     void hy4_drafts();
     void mtp_drafts();
     void pictures();
@@ -807,13 +808,7 @@ void ModelReport::inkling() {
     if (!drafter_named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + drafter_named);
     else if (!line.empty()) say("  " + bare(line));
     read_kept();
-    if (const json& v = jget(c, "vision");
-        v.is_object() && truthy(jget(v, "gpu")) && !truthy(jget(v, "lend")) && !jget(v, "cuda_device").is_null()) {
-        std::error_code ec;
-        const auto size = std::filesystem::file_size(u8_path(jstr(v, "mmproj")), ec);
-        enc_gpu = find_gpu(str_of(v["cuda_device"]), gpus);
-        enc = ec ? 0.0 : (double) size + kEncoderSlackMiB * kMiB;
-    }
+    read_encoder(true);
     if (main != nullptr)
         room = (double) main->memory_mib * kMiB - (double) m.bytes - drafter - kInkBesideModelGiB * kGiB -
                beside_it(*main) - keeps(*main);
@@ -993,6 +988,19 @@ void ModelReport::read_kept() {
     }
 }
 
+void ModelReport::read_encoder(bool lends) {
+    // the pictures' encoder on a GPU: its projector and buffers on its card, where the engine does not lend it its own
+    // (`lends`: the config's "lend" asks it)
+    const json& v = jget(c, "vision");
+    if (!v.is_object() || !truthy(jget(v, "gpu")) || (lends && truthy(jget(v, "lend"))) ||
+        jget(v, "cuda_device").is_null())
+        return;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(u8_path(config_path(c, jstr(v, "mmproj"))), ec);
+    enc_gpu = find_gpu(str_of(v["cuda_device"]), gpus);
+    enc = ec ? 0.0 : (double) size + kEncoderSlackMiB * kMiB;
+}
+
 void ModelReport::gemma4() {
     // Gemma 4: the whole model, its drafter and the context's cells on its card, or its layers split over the fewest
     // of its cards that hold them at --max-context's cells, else gemma4::kPlanCells (the engine's plan,
@@ -1003,7 +1011,8 @@ void ModelReport::gemma4() {
     const std::string line = resolve_drafter(probe, m.arch);
     const std::string draft_file = drafter_arg(engine_args(probe));
     std::error_code ec;
-    const double draft_bytes = draft_file.empty() ? 0.0 : (double) fs::file_size(u8_path(draft_file), ec);
+    const auto draft_size = draft_file.empty() ? 0 : fs::file_size(u8_path(config_path(c, draft_file)), ec);
+    const double draft_bytes = draft_file.empty() || ec ? 0.0 : (double) draft_size;
     whole = (double) (m.context > 0 ? m.context : kQwenDefaultCtx);
     const std::string set = ea.value("--max-context").value_or("");
     if (main == nullptr) return;
@@ -1012,14 +1021,7 @@ void ModelReport::gemma4() {
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) cards.push_back(g);
     if (m.one_card || m.layer_cell_bytes.size() != m.layer_bytes.size()) cards.resize(1);   // (or its layers unread)
-    // the pictures' encoder: its projector on its card, which the start finds taken (Gemma 4's engine lends none)
-    const json& vis = jget(c, "vision");
-    int enc_card = -1;
-    double enc_bytes = 0;
-    if (vis.is_object() && truthy(jget(vis, "gpu")) && !jget(vis, "cuda_device").is_null()) {
-        enc_card = find_gpu(str_of(vis["cuda_device"]), gpus);
-        enc_bytes = (double) fs::file_size(u8_path(jstr(vis, "mmproj")), ec) + kEncoderSlackMiB * kMiB;
-    }
+    read_encoder(false);   // (its card's VRAM the start finds taken: Gemma 4's engine lends none)
     const double part = (double) m.full_query_width * 4 * kGemma4PartsPerCell;   // a cell's partial sums, a card
     const double plan_cells = set.empty() ? std::min(whole, (double) gemma4::kPlanCells) : std::atof(set.c_str());
     std::vector<uint64_t> rooms_at, cost;   // each card's room past its reserve and the engine's buffers; a layer's
@@ -1033,7 +1035,7 @@ void ModelReport::gemma4() {
             reserve = (double) std::atoll(mib->c_str()) * kMiB;
         rooms_at.push_back((uint64_t) std::max(0.0, (double) cards[i]->memory_mib * kMiB - reserve -
                                                         kGemma4BesideGiB * kGiB - part * plan_cells -
-                                                        (cards[i]->index == enc_card ? enc_bytes : 0.0)));
+                                                        beside_it(*cards[i])));
     }
     uint64_t layers = 0;
     for (size_t l = 0; l < m.layer_bytes.size(); ++l) {
