@@ -6,7 +6,9 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/expert_groups.cuh"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
+#include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/per_device.cuh"
@@ -49,12 +51,14 @@ template <int HD> int attn_pairs() {
         int most = 0;
         CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         const int fit = (int) (((size_t) most - g4k::attn_smem<HD>(0)) / (HD * sizeof(float)));
-        const int pairs = std::max(1, std::min(16, fit));
+        const int pairs = std::max(1, std::min(g4k::kDecMaxWarps, fit));
         CK(cudaFuncSetAttribute(g4k::k_attn_dec<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) g4k::attn_smem<HD>(pairs)));
         return pairs;
     });
 }
+
+constexpr int kMTileRows = 16;   // an m-tile's rows (the tensor cores' m16n8k16)
 
 /// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block: its dynamic shared memory
 /// allowed on the first launch
@@ -64,7 +68,7 @@ void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T,
     static K::SmemOnce smem;
     smem(g4fa::k_fa_dec<HD, MT>, (int) sizeof(g4fa::DecSmem<HD, MT>), "Gemma 4's decode attention");
     const int rows = T * (H / HKV);
-    const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + 16 * MT - 1) / (16 * MT)));
+    const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + kMTileRows * MT - 1) / (kMTileRows * MT)));
     g4fa::k_fa_dec<HD, MT><<<grid, g4fa::dec_threads<HD, MT>(), sizeof(g4fa::DecSmem<HD, MT>), st>>>(
         q, g4fa::Src{c.k, c.v, c.cap, c.ring}, pos0, T, H, window, chunk, n_chunk, pacc, pm, pl);
 }
@@ -80,8 +84,9 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
     const int G = H / HKV, chunk = window > 0 ? kSwaChunkCells : kChunkCells;
     if constexpr (HD == sizes::kHeadWide) {
-        if (T * G <= 16) dec_launch<HD, 1>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-        else if (T * G <= 32) dec_launch<HD, 2>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+        if (T * G <= kMTileRows) dec_launch<HD, 1>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+        else if (T * G <= 2 * kMTileRows)
+            dec_launch<HD, 2>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
         else dec_launch<HD, 4>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
     } else {
         const int np = std::min(T * G, attn_pairs<HD>());
@@ -267,8 +272,8 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
                                                                  grp_start, n_groups, ent_dst, ent_tok);
         quant(h2 + at, N, T);
         K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * 36, escr, erows,
-                                 st);
+                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq,
+                                 (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
     }
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
 }

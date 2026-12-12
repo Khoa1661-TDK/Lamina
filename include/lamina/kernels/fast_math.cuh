@@ -8,6 +8,9 @@
 
 namespace lamina::kernels {
 
+/// log2(e): an exponential's argument as a power of 2
+inline constexpr float kLog2e = 1.4426950408889634f;
+
 /// `a / b`: div.approx.ftz
 __device__ __forceinline__ float fdiv_fm(float a, float b) {
     float r;
@@ -29,11 +32,14 @@ __device__ __forceinline__ float fmul_fm(float a, float b) {
     return r;
 }
 
-/// `expf(a)` and `__expf(a)`: 2^(a log2 e) as mul.ftz and ex2.approx.ftz
-__device__ __forceinline__ float fexp_fm(float a) {
+/// `exp2f(a)`: ex2.approx.ftz (-inf: 0)
+__device__ __forceinline__ float fex2_fm(float a) {
     float r;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(fmul_fm(a, 1.44269504f)));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
     return r;
 }
+
+/// `expf(a)` and `__expf(a)`: 2^(a log2 e) as mul.ftz and ex2.approx.ftz
+__device__ __forceinline__ float fexp_fm(float a) { return fex2_fm(fmul_fm(a, kLog2e)); }
 
 }   // namespace lamina::kernels

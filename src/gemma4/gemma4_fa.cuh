@@ -30,7 +30,6 @@ constexpr int kThreads = 32 * kWarps;                     // threads a block
 constexpr int kDW = lamina::gemma4::sizes::kFaWarpDims;   // a warp's dims of its rows
 constexpr int kQSteps = kDW / 16;                         // the scores' k steps a warp takes
 constexpr int kOTiles = kDW / 8;                          // a warp's 8-dim output tiles
-constexpr float kLog2e = 1.4426950408889634f;
 
 /// warps an m-tile (a 512-wide head's halves), query rows a block
 template <int HD> __host__ __device__ constexpr int halves() { return HD / kDW; }
@@ -53,11 +52,11 @@ struct Src {
     const __half* sv = nullptr;
 };
 
-__device__ __forceinline__ float ex2(float x) {   // 2^x (-inf: 0)
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
+using lamina::kernels::fex2_fm;
+using lamina::kernels::kLog2e;
+
+/// a position's cell: its own, or a window layer's place in its ring (the position modulo `ring`)
+__device__ __forceinline__ int cell_slot(int pos, int ring) { return ring ? pos % ring : pos; }
 
 /// Cells base .. base + n - 1 of KV head kvh (K's or V's: `cells`, `chunk`) into a tile through cp.async, zeros past
 /// them (which the mask keeps out).  A whole tile in one place (the cells without the ring's wrap, or the chunk's own
@@ -74,7 +73,7 @@ __device__ __forceinline__ void load(__half* dst, const __half* cells, const __h
             row0 = chunk + ((size_t) (base - p0) * HKV + kvh) * HD;
             stride = (size_t) HKV * HD;
         } else if (chunk == nullptr || base + kBc <= p0) {
-            const int slot = s.ring ? base % s.ring : base;
+            const int slot = cell_slot(base, s.ring);
             if (slot + kBc <= (s.ring ? s.ring : s.cap)) {
                 row0 = cells + ((size_t) kvh * s.cap + slot) * HD;
                 stride = HD;
@@ -96,7 +95,7 @@ __device__ __forceinline__ void load(__half* dst, const __half* cells, const __h
             const int p = base + c;
             const __half* row = chunk != nullptr && p >= p0
                                     ? chunk + ((size_t) (p - p0) * HKV + kvh) * HD
-                                    : cells + ((size_t) kvh * s.cap + (s.ring ? p % s.ring : p)) * HD;
+                                    : cells + ((size_t) kvh * s.cap + cell_slot(p, s.ring)) * HD;
             cp_async16(d, row + j * 8);
         } else {
             *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
@@ -231,7 +230,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
         xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
         const float nA = fmaxf(mA, xA), nB = fmaxf(mB, xB);
         const bool eA = nA == -INFINITY, eB = nB == -INFINITY;   // no cell seen yet
-        const float aA = eA ? 1.f : ex2(mA - nA), aB = eB ? 1.f : ex2(mB - nB);
+        const float aA = eA ? 1.f : fex2_fm(mA - nA), aB = eB ? 1.f : fex2_fm(mB - nB);
         mA = nA;
         mB = nB;
         // the probabilities as the A fragments of the tile's two 16-cell steps, the lane's part of the rows' sums
@@ -239,8 +238,8 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
         float sA = 0.f, sB = 0.f;
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
-            const float p0A = eA ? 0.f : ex2(s[n][0] - nA), p1A = eA ? 0.f : ex2(s[n][1] - nA);
-            const float p0B = eB ? 0.f : ex2(s[n][2] - nB), p1B = eB ? 0.f : ex2(s[n][3] - nB);
+            const float p0A = eA ? 0.f : fex2_fm(s[n][0] - nA), p1A = eA ? 0.f : fex2_fm(s[n][1] - nA);
+            const float p0B = eB ? 0.f : fex2_fm(s[n][2] - nB), p1B = eB ? 0.f : fex2_fm(s[n][3] - nB);
             sA += p0A + p1A;
             sB += p0B + p1B;
             pa[n >> 1][(n & 1) * 2] = h2(p0A, p1A);
@@ -333,7 +332,7 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
             __half* d = dst + fa64::kv_at<HD>(cell, j);
             if (cell < n) {
                 const int p = base + cell;
-                cp_async16(d, cells + ((size_t) kvh * c.cap + (c.ring ? p % c.ring : p)) * HD + j * 8);
+                cp_async16(d, cells + ((size_t) kvh * c.cap + cell_slot(p, c.ring)) * HD + j * 8);
             } else {
                 *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
             }
@@ -419,15 +418,15 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
         xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
         const float nA = fmaxf(mA, xA), nB = fmaxf(mB, xB);
         const bool eA = nA == -INFINITY, eB = nB == -INFINITY;
-        const float aA = eA ? 1.f : ex2(mA - nA), aB = eB ? 1.f : ex2(mB - nB);
+        const float aA = eA ? 1.f : fex2_fm(mA - nA), aB = eB ? 1.f : fex2_fm(mB - nB);
         mA = nA;
         mB = nB;
         unsigned pa[4];
         float sA = 0.f, sB = 0.f;
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-            const float p0A = eA ? 0.f : ex2(s[n][0] - nA), p1A = eA ? 0.f : ex2(s[n][1] - nA);
-            const float p0B = eB ? 0.f : ex2(s[n][2] - nB), p1B = eB ? 0.f : ex2(s[n][3] - nB);
+            const float p0A = eA ? 0.f : fex2_fm(s[n][0] - nA), p1A = eA ? 0.f : fex2_fm(s[n][1] - nA);
+            const float p0B = eB ? 0.f : fex2_fm(s[n][2] - nB), p1B = eB ? 0.f : fex2_fm(s[n][3] - nB);
             sA += p0A + p1A;
             sB += p0B + p1B;
             pa[n * 2] = h2(p0A, p1A);

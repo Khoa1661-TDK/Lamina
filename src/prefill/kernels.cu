@@ -596,11 +596,7 @@ __device__ __forceinline__ void ga_of(const float (&x)[4], const float (&y)[4], 
     a[2] = h2(y[0], y[1]);
     a[3] = h2(y[2], y[3]);
 }
-__device__ __forceinline__ float gex2(float x) {   // 2^x, subnormal results flushed
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
+using lamina::kernels::fex2_fm;   // (2^x, subnormal results flushed)
 
 // prep warp 0: K K^T from FP16 K, which it keeps for the walk; prep warp 1: Q K^T as hi(Q) hi(K) with FP32 sums plus
 // (hi(Q) lo(K) + lo(Q) hi(K)) / 2^11 with FP16 sums (twice the rate), keeping hi(Q)
@@ -687,7 +683,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
             qr[i] = x.qk[tt][i];
         }
 #pragma unroll
-        for (int i = 0; i < GCL; ++i) e[i] = gex2((i <= tt ? gt - gi[i] : 0.0f) * LOG2E);
+        for (int i = 0; i < GCL; ++i) e[i] = fex2_fm((i <= tt ? gt - gi[i] : 0.0f) * LOG2E);
         uint32_t* pr = reinterpret_cast<uint32_t*>(out.tp[jj].p[tt]);
 #pragma unroll
         for (int i = 0; i < GCL; i += 2) {
@@ -696,10 +692,10 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
             pr[i / 2] = h2(i <= tt ? e[i] * qr[i] : 0.0f, i + 1 <= tt ? e[i + 1] * qr[i + 1] : 0.0f);
         }
         float* s = out.tp[jj].s;
-        s[tt] = gex2(gt * LOG2E);
-        s[GCL + tt] = gex2((gl - gt) * LOG2E);
+        s[tt] = fex2_fm(gt * LOG2E);
+        s[GCL + tt] = fex2_fm((gl - gt) * LOG2E);
         s[2 * GCL + tt] = bt;
-        if (tt == 0) s[3 * GCL] = gex2(gl * LOG2E);
+        if (tt == 0) s[3 * GCL] = fex2_fm(gl * LOG2E);
     }
     lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // T = (I + A)^-1, column tt: x_t = -sum_{m < t} A[t][m] x_m, x_tt = 1

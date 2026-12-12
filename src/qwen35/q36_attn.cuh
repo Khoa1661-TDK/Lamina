@@ -37,7 +37,7 @@ constexpr int kQ8Row = kHD + 16;            // a q8_0 cell: its 256 values in in
 constexpr int kRows = 128;                  // query rows a block
 constexpr int kBc = fa64::kBc;              // cells a tile
 constexpr int kThreads = kRows / 16 * 32;   // a warp an m-tile
-constexpr float kLog2e = 1.4426950408889634f;
+using lamina::kernels::kLog2e;
 struct Smem {   // the FP16 stages; q8_0: then a tile's raw values, K's and V's (kHD bytes a cell)
     __half k[2][kBc * kHD];
     __half v[2][kBc * kHD];
@@ -47,11 +47,7 @@ constexpr size_t smem_bytes(bool q8) { return sizeof(Smem) + (q8 ? kRawBytes : 0
 constexpr int kRawPer = kBc * kHD / 16 / kThreads;   // a thread's 16-byte pieces of a raw K (V) tile
 static_assert(kBc * kHD / 16 % kThreads == 0, "the raw tiles' pieces over the block");
 
-__device__ __forceinline__ float ex2(float x) {   // 2^x (-inf: 0)
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
+using lamina::kernels::fex2_fm;
 
 /// This thread's pieces of cells [0, n) of a q8_0 tile into `raw` (K's, then V's), their blocks' scales into d
 __device__ __forceinline__ void raw_load(uint8_t* raw, const uint8_t* kq, const uint8_t* vq, int n,
@@ -236,7 +232,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa_prompt(const float* __restri
         xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
         const float nA = fmaxf(mA, xA), nB = fmaxf(mB, xB);
         const bool eA = nA == -INFINITY, eB = nB == -INFINITY;   // no cell seen yet (a padding row)
-        const float aA = eA ? 1.f : ex2(mA - nA), aB = eB ? 1.f : ex2(mB - nB);
+        const float aA = eA ? 1.f : fex2_fm(mA - nA), aB = eB ? 1.f : fex2_fm(mB - nB);
         mA = nA;
         mB = nB;
         // the probabilities as the A fragments of the tile's two 16-cell steps, the lane's part of the rows' sums
@@ -244,8 +240,8 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa_prompt(const float* __restri
         float sA = 0.f, sB = 0.f;
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
-            const float p0A = eA ? 0.f : ex2(s[n][0] - nA), p1A = eA ? 0.f : ex2(s[n][1] - nA);
-            const float p0B = eB ? 0.f : ex2(s[n][2] - nB), p1B = eB ? 0.f : ex2(s[n][3] - nB);
+            const float p0A = eA ? 0.f : fex2_fm(s[n][0] - nA), p1A = eA ? 0.f : fex2_fm(s[n][1] - nA);
+            const float p0B = eB ? 0.f : fex2_fm(s[n][2] - nB), p1B = eB ? 0.f : fex2_fm(s[n][3] - nB);
             sA += p0A + p1A;
             sB += p0B + p1B;
             pa[n >> 1][(n & 1) * 2] = h2(p0A, p1A);
@@ -336,7 +332,7 @@ __global__ void __launch_bounds__(kHD) k_fa_merge(Parts parts, int n_parts, int 
     for (int z = 0; z < n_parts; ++z) {
         const float mz = parts.m[(size_t) z * rows + r];
         if (mz == -INFINITY) continue;   // (a part of no cell)
-        const float w = ex2(mz - mx);
+        const float w = fex2_fm(mz - mx);
         l += parts.l[(size_t) z * rows + r] * w;
         const float* oz = z == 0 ? parts.o0 : parts.o + (size_t) (z - 1) * rows * kHD;
         o += oz[(size_t) r * kHD + d] * w;

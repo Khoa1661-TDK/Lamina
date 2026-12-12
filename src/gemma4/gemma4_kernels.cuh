@@ -149,7 +149,7 @@ struct Cells {
     int cap = 0;    // cells a KV head (the context, or the ring)
     int ring = 0;   // > 0: a window layer's ring of that many cells
     __device__ __forceinline__ size_t at(int kvh, int pos, int hd) const {
-        return ((size_t) kvh * cap + (ring ? pos % ring : pos)) * hd;
+        return ((size_t) kvh * cap + g4fa::cell_slot(pos, ring)) * hd;
     }
 };
 
@@ -208,11 +208,11 @@ template <int HD> __host__ __device__ constexpr size_t attn_stage() {   // a sta
 template <int HD> __host__ __device__ constexpr size_t attn_smem(int pairs) {
     return 2 * attn_stage<HD>() + (size_t) pairs * HD * sizeof(float);
 }
-constexpr int kDecWarps = 4;
+constexpr int kDecWarps = 4, kDecMaxWarps = 16;   // (the most: one a pair)
 template <int HD>
-__global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const int32_t* pos0, int T, int H, int np,
-                                                  int window, int chunk, int n_chunk, float* pacc, float* pm,
-                                                  float* pl) {
+__global__ void __launch_bounds__(32 * kDecMaxWarps) k_attn_dec(const float* q, Cells c, const int32_t* pos0, int T,
+                                                                int H, int np, int window, int chunk, int n_chunk,
+                                                                float* pacc, float* pm, float* pl) {
     constexpr int TILE = attn_tile<HD>(), LPC = 32 / TILE, SPAN = HD / 2 / LPC, PER = HD / 32, PIECES = HD / 8;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     float* qs = reinterpret_cast<float*>(smem_raw + 2 * attn_stage<HD>());
@@ -348,14 +348,7 @@ __device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E
                 bv = pr[e];
                 bi = e;
             }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
+        lamina::kernels::warp_argmax(bv, bi);
         picked[k] = bv;
         pid[k] = bi;
         tot += bv;
@@ -363,7 +356,7 @@ __device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E
         if (lane == 0) pr[bi] = -INFINITY;
         __syncwarp();
     }
-    tot = fmaxf(tot, 6.103515625e-5f);
+    tot = fmaxf(tot, lamina::kernels::kF16MinNormal);
     if (lane == 0)
         for (int k = 0; k < K; ++k) {
             ids[k] = pid[k];
