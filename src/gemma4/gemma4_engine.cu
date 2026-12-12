@@ -44,13 +44,42 @@ template <int HD> int attn_pairs() {
     return n;
 }
 
+/// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block: its dynamic shared memory
+/// allowed on the first launch
+template <int HD, int MT>
+void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
+                int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
+    static const bool set = [] {
+        CK(cudaFuncSetAttribute(g4fa::k_fa_dec<HD, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) sizeof(g4fa::DecSmem<HD, MT>)));
+        return true;
+    }();
+    (void) set;
+    const int rows = T * (H / HKV);
+    const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + 16 * MT - 1) / (16 * MT)));
+    g4fa::k_fa_dec<HD, MT><<<grid, g4fa::dec_threads<HD, MT>(), sizeof(g4fa::DecSmem<HD, MT>), st>>>(
+        q, g4fa::Src{c.k, c.v, c.cap, c.ring}, pos0, T, H, window, n_chunk, pacc, pm, pl);
+}
+
+/// A decode or verify forward's attention of a layer, its chunks' partials merged into out.  A full layer's 512-wide
+/// heads (G = 8 or 16 query heads a KV head, every cell of the context) on the tensor cores, its rows in m-tiles of 16
+/// (one, two or four a block as the rows need: four took 64 rows 2.5% sooner than two blocks of two); a window
+/// layer's (2 query heads a KV head over 1,024 cells) a warp a row's head (k_attn_dec), which left the m-tiles
+/// mostly empty there: the decode at 78K tokens 4.7% faster than on the tensor cores.
 template <int HD>
 void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
-    const int G = H / HKV, np = std::min(T * G, attn_pairs<HD>());
-    const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((T * G + np - 1) / np));
-    g4k::k_attn_dec<HD><<<grid, 32 * std::max(np, g4k::kDecWarps), g4k::attn_smem<HD>(np), st>>>(
-        q, c, pos0, T, H, np, window, n_chunk, pacc, pm, pl);
+    const int G = H / HKV;
+    if constexpr (HD == 512) {
+        if (T * G <= 16) dec_launch<HD, 1>(q, c, pos0, T, H, HKV, window, n_chunk, pacc, pm, pl, st);
+        else if (T * G <= 32) dec_launch<HD, 2>(q, c, pos0, T, H, HKV, window, n_chunk, pacc, pm, pl, st);
+        else dec_launch<HD, 4>(q, c, pos0, T, H, HKV, window, n_chunk, pacc, pm, pl, st);
+    } else {
+        const int np = std::min(T * G, attn_pairs<HD>());
+        const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((T * G + np - 1) / np));
+        g4k::k_attn_dec<HD><<<grid, 32 * std::max(np, g4k::kDecWarps), g4k::attn_smem<HD>(np), st>>>(
+            q, c, pos0, T, H, np, window, n_chunk, pacc, pm, pl);
+    }
     g4k::k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, pos0, H, window, n_chunk, out);
 }
 
