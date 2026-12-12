@@ -3,9 +3,10 @@
 // What llama.cpp's mtmd does for these projector types at the pinned commit, kept operation for operation and in
 // its order (tools/mtmd/clip.cpp, models/qwen3vl.cpp, models/hunyuanvl.cpp, models/gemma4v.cpp, models/gemma4uv.cpp,
 // MIT; Hy4's adapter and limits from pull request 32517's models/hy-v4-flash.cpp): the weights in their GGUF types in
-// ggml's CPU backend, a graph built per picture for its size.  (Gemma 4's products clamp nothing: Projector::open
-// refuses a file with clipped linears, and mtmd's clamps to the float range leave finite values as they are.)  The
-// graph's nodes are added in mtmd's order, so ggml's kernels see the same work and the rows come out the same.
+// ggml's CPU backend, a graph built per picture for its size.  (gemma4v's products clamp their inputs and outputs where
+// the file has the limits, E2B's and E4B's towers; mtmd's clamps of the others, to the float range, leave finite
+// values as they are.)  The graph's nodes are added in mtmd's order, so ggml's kernels see the same work and the rows
+// come out the same.
 #include "backends.hpp"
 
 #include "lamina/kernels/cpu/pool.hpp"
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -103,6 +105,7 @@ struct Model : ProjectorParams {
     ggml_tensor* std_scale = nullptr;
     ggml_tensor* input_proj = nullptr;
     ggml_tensor* patch_norm[3][2] = {};   // gemma4uv's three LayerNorms (weight, bias): patch, embedding, position
+    std::unordered_map<std::string, Clip> clips;   // gemma4v's clipped linears by their matrices' names
 };
 
 constexpr int kMaxNodes = 8192;
@@ -149,6 +152,14 @@ struct Graph {
         ggml_set_name(inp_raw, "inp_raw");
         ggml_set_input(inp_raw);
         return inp_raw;
+    }
+
+    // a product (mtmd's build_mm): a clipped linear's input and output clamped to its limits
+    ggml_tensor* mm(ggml_tensor* w, ggml_tensor* x) const {
+        const auto it = m.clips.find(ggml_get_name(w));
+        if (it == m.clips.end()) return ggml_mul_mat(ctx0, w, x);
+        const Clip& c = it->second;
+        return ggml_clamp(ctx0, ggml_mul_mat(ctx0, w, ggml_clamp(ctx0, x, c.in_lo, c.in_hi)), c.out_lo, c.out_hi);
     }
 
     ggml_tensor* build_norm(ggml_tensor* cur, ggml_tensor* mw, ggml_tensor* mb, bool rms, float norm_eps) const {
@@ -207,7 +218,7 @@ struct Graph {
             cur = ggml_cont_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
         }
         if (tap_attn) tap(cur, "fa0");
-        if (wo) cur = ggml_mul_mat(ctx0, wo, cur);
+        if (wo) cur = mm(wo, cur);
         if (wo_b) cur = ggml_add(ctx0, cur, wo_b);
         return cur;
     }
@@ -537,9 +548,9 @@ struct Graph {
             ggml_tensor* cur = build_norm(inpL, layer.ln_1_w, nullptr, true, eps);
             if (il == 0) tap(cur, "ln0");
             tap_attn = il == 0;
-            ggml_tensor* Qcur = ggml_mul_mat(ctx0, layer.q_w, cur);
-            ggml_tensor* Kcur = ggml_mul_mat(ctx0, layer.k_w, cur);
-            ggml_tensor* Vcur = ggml_mul_mat(ctx0, layer.v_w, cur);
+            ggml_tensor* Qcur = mm(layer.q_w, cur);
+            ggml_tensor* Kcur = mm(layer.k_w, cur);
+            ggml_tensor* Vcur = mm(layer.v_w, cur);
             Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head, n_patches, 1);
             Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head_kv, n_patches, 1);
             Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, n_patches, 1);
@@ -554,10 +565,10 @@ struct Graph {
             cur = ggml_add(ctx0, cur, inpL);
             inpL = cur;
             cur = build_norm(cur, layer.ln_2_w, nullptr, true, eps);
-            ggml_tensor* up = ggml_mul_mat(ctx0, layer.ff_up_w, cur);
-            cur = ggml_mul_mat(ctx0, layer.ff_gate_w, cur);
+            ggml_tensor* up = mm(layer.ff_up_w, cur);
+            cur = mm(layer.ff_gate_w, cur);
             cur = ggml_geglu_split(ctx0, cur, up);
-            cur = ggml_mul_mat(ctx0, layer.ff_down_w, cur);
+            cur = mm(layer.ff_down_w, cur);
             cur = build_norm(cur, layer.ff_post_norm, nullptr, true, eps);
             inpL = ggml_add(ctx0, inpL, cur);
             if (tap_layer(il)) tap(inpL, "layer" + std::to_string(il));
@@ -569,10 +580,12 @@ struct Graph {
         cur = ggml_reshape_3d(ctx0, cur, out_x * out_y, n_embd, n_batch);
         cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
         cur = ggml_scale(ctx0, cur, sqrtf((float) n_embd));
-        cur = ggml_sub(ctx0, cur, m.std_bias);
-        cur = ggml_mul(ctx0, cur, m.std_scale);
+        if (m.std_bias && m.std_scale) {   // (E2B's and E4B's towers have none)
+            cur = ggml_sub(ctx0, cur, m.std_bias);
+            cur = ggml_mul(ctx0, cur, m.std_scale);
+        }
         cur = ggml_rms_norm(ctx0, cur, eps);
-        cur = ggml_mul_mat(ctx0, m.input_proj, cur);
+        cur = mm(m.input_proj, cur);
         ggml_build_forward_expand(gf, cur);
         return gf;
     }
@@ -656,6 +669,7 @@ public:
 
         proj_.open(p);
         static_cast<ProjectorParams&>(m_) = proj_;
+        m_.clips = proj_.clips();
         load();
         // ggml's fast flash attention kernel takes heads that are whole vectors: 8 floats with AVX2, which this
         // tower's 72 are, 16 with AVX-512, where 72 go to a kernel several times slower.  A build with AVX-512 pads
@@ -770,8 +784,8 @@ private:
         }
         if (gemma4) {   // its projection to the text width; gemma4v's standardization, gemma4uv's three norms
             m_.input_proj = get("mm.input_projection.weight");
-            m_.std_bias = get("v.std_bias", m_.kind == Kind::gemma4v);
-            m_.std_scale = get("v.std_scale", m_.kind == Kind::gemma4v);
+            m_.std_bias = get("v.std_bias", false);
+            m_.std_scale = get("v.std_scale", false);
             for (int i = 0; i < 3 && m_.kind == Kind::gemma4uv; ++i) {
                 const std::string n = "v.patch_norm." + std::to_string(i + 1);
                 m_.patch_norm[i][0] = get(n + ".weight");

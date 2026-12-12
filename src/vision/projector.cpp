@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace lamina::vision {
 namespace {
@@ -190,17 +191,30 @@ void Projector::open(const EncoderParams& p) {
     file_ = ggml_fopen(path_.c_str(), "rb");
     if (file_ == nullptr) throw std::runtime_error("the file cannot be opened");
 
-    // mtmd's Gemma 4 products clamp their inputs and outputs where the file has the limits (clipped linears):
-    // these files have none, and this encoder does not read them
+    // mtmd's gemma4v products clamp their inputs and outputs where the file has the limits (clipped linears: E2B's
+    // and E4B's towers), each a scalar beside its matrix; another type's tower has none mtmd would read
+    constexpr std::pair<const char*, float Clip::*> kLimits[] = {{".input_min", &Clip::in_lo},
+                                                                 {".input_max", &Clip::in_hi},
+                                                                 {".output_min", &Clip::out_lo},
+                                                                 {".output_max", &Clip::out_hi}};
     for (const auto& [name, info] : tensors_)
-        for (const char* limit : {".input_min", ".input_max", ".output_min", ".output_max"})
-            if (name.size() > std::strlen(limit) &&
-                name.compare(name.size() - std::strlen(limit), std::string::npos, limit) == 0)
+        for (const auto& [suffix, limit] : kLimits) {
+            if (!name.ends_with(suffix) || name.starts_with("a.")) continue;   // (the audio tower's: not read)
+            if (kind != ProjectorKind::gemma4v)
                 throw std::runtime_error("its tower has clipped linears (" + name +
                                          "), which this encoder does not read");
-    if (kind == ProjectorKind::gemma4v)
-        for (const char* t : {"v.std_bias", "v.std_scale", "mm.input_projection.weight"})
-            if (find(t) == nullptr) throw std::runtime_error(std::string("the projector has no tensor ") + t);
+            const std::string weight = name.substr(0, name.size() - std::strlen(suffix)) + ".weight";
+            if (find(weight) == nullptr) throw std::runtime_error(name + " limits no matrix of the projector");
+            const std::vector<float> v = floats(name);
+            if (v.size() != 1) throw std::runtime_error(name + " is not one value");
+            clips_[weight].*limit = v[0];
+        }
+    if (kind == ProjectorKind::gemma4v) {   // (the standardization both or neither: E2B's and E4B's have none)
+        if (find("mm.input_projection.weight") == nullptr)
+            throw std::runtime_error("the projector has no tensor mm.input_projection.weight");
+        if ((find("v.std_bias") == nullptr) != (find("v.std_scale") == nullptr))
+            throw std::runtime_error("the projector has one of v.std_bias and v.std_scale without the other");
+    }
 
     // what mtmd's tower builder would also apply, and these projectors do not have (Inkling 2's has a class token
     // and scales each block's two outputs; Gemma 4's norms its heads and its two outputs, and gates its FFN)
@@ -227,6 +241,11 @@ void Projector::open(const EncoderParams& p) {
 const TensorInfo* Projector::find(const std::string& name) const {
     const auto it = tensors_.find(name);
     return it == tensors_.end() ? nullptr : &it->second;
+}
+
+const Clip* Projector::clip(const std::string& weight) const {
+    const auto it = clips_.find(weight);
+    return it == clips_.end() ? nullptr : &it->second;
 }
 
 void Projector::read(const std::string& name, const TensorInfo& info, void* dst) {

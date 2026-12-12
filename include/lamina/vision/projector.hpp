@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -63,6 +64,14 @@ struct TensorInfo {
     size_t bytes = 0;
 };
 
+/// A clipped linear's limits (mtmd's Gemma4ClippableLinear, gemma4v's E2B and E4B towers): its input clamped to [in_lo,
+/// in_hi] before the product, its output to [out_lo, out_hi] after it; a limit the file does not have is the float
+/// range's
+struct Clip {
+    float in_lo = -std::numeric_limits<float>::max(), in_hi = std::numeric_limits<float>::max();
+    float out_lo = -std::numeric_limits<float>::max(), out_hi = std::numeric_limits<float>::max();
+};
+
 class Projector : public ProjectorParams {
 public:
     Projector() = default;
@@ -81,6 +90,10 @@ public:
     void read(const std::string& name, const TensorInfo& info, void* dst);
     /// the tensor as floats, from an F32, F16 or BF16 tensor (throws for another type, or a name that is not there)
     std::vector<float> floats(const std::string& name);
+    /// matrix `weight`'s limits where it is a clipped linear (gemma4v's), else nullptr
+    const Clip* clip(const std::string& weight) const;
+    /// every clipped linear by its matrix's name
+    const std::unordered_map<std::string, Clip>& clips() const { return clips_; }
     /// ggml's description of every tensor (no data): the context gguf_init_from_file fills
     ggml_context* meta() const { return meta_; }
     gguf_context* gguf() const { return gguf_; }
@@ -91,6 +104,7 @@ private:
     ggml_context* meta_ = nullptr;
     std::FILE* file_ = nullptr;
     std::unordered_map<std::string, TensorInfo> tensors_;
+    std::unordered_map<std::string, Clip> clips_;
 };
 
 /// Qwen's learned position table at a grid of width x height patches: bilinear between the table's cells with the

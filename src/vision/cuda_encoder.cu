@@ -17,7 +17,8 @@
 //   Gemma 4     gemma4v: the patches in [-1, 1] rounded to FP16 (mtmd's im2col), its two position tables' rows; blocks
 //               of RMS norms - each head's q and k with weights, v without, the 2-D rotary positions (NEOX) between -
 //               an unscaled attention, the outputs normed before their residuals, a gated FFN of GELU (tanh); the
-//               rows averaged over 3x3 patches, scaled by sqrt(width), standardized, RMS-normed and projected.
+//               rows averaged over 3x3 patches, scaled by sqrt(width), standardized, RMS-normed and projected; E2B's
+//               and E4B's products clipped linears (their inputs and outputs clamped to the file's limits, mtmd's).
 //               gemma4uv: no blocks - a 48x48 patch's pixels LayerNormed, projected, normed, the positions added and
 //               normed, then the RMS norm and the projection (run_gemma4)
 //
@@ -84,6 +85,24 @@ inline unsigned grid1(int64_t n) { return (unsigned) ((n + kThreads - 1) / kThre
 __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
+}
+
+/// A clipped linear's limits (ggml's clamp): y = min(max(x, lo), hi) over n values, rounded to FP16 (a product's
+/// input) or as floats (in place where y is x)
+__global__ void k_to_f16_clamp(const float* x, __half* y, int64_t n, float lo, float hi) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(fminf(fmaxf(x[i], lo), hi));
+}
+__global__ void k_clamp(const float* x, float* y, int64_t n, float lo, float hi) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = fminf(fmaxf(x[i], lo), hi);
+}
+/// the same over T rows of n values `ld` apart, in place (a clipped linear's output)
+__global__ void k_clamp_rows(float* y, int64_t T, int64_t n, int64_t ld, float lo, float hi) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * n) return;
+    float& v = y[(i / n) * ld + i % n];
+    v = fminf(fmaxf(v, lo), hi);
 }
 
 /// BF16 bits to FP16 bits, in place
@@ -188,8 +207,9 @@ __global__ void k_rms_add(float* x, const float* y, const float* w, int E, float
     for (int i = (int) threadIdx.x; i < E; i += (int) blockDim.x) xr[i] += yr[i] * scale * w[i];
 }
 
-/// gemma4v's pooler: out[t] = (the k x k patches' rows summed, rows then columns) / k^2 * scale, minus b, times s, the
-/// tokens t = ty * ox + tx of a grid of ox columns over pw patches a row: grid (tokens), block kNormThreads
+/// gemma4v's pooler: out[t] = (the k x k patches' rows summed, rows then columns) / k^2 * scale, minus b, times s (b
+/// null: neither, E2B's and E4B's), the tokens t = ty * ox + tx of a grid of ox columns over pw patches a row: grid
+/// (tokens), block kNormThreads
 __global__ void k_pool_std(const float* x, float* out, const float* b, const float* s, int pw, int ox, int k, int E,
                            float scale) {
     const int t = (int) blockIdx.x, ty = t / ox, tx = t % ox;
@@ -198,7 +218,7 @@ __global__ void k_pool_std(const float* x, float* out, const float* b, const flo
         for (int ky = 0; ky < k; ++ky)
             for (int kx = 0; kx < k; ++kx) sum += x[((size_t) (k * ty + ky) * pw + k * tx + kx) * E + c];
         sum /= (float) (k * k);
-        out[(size_t) t * E + c] = (sum * scale - b[c]) * s[c];
+        out[(size_t) t * E + c] = b != nullptr ? (sum * scale - b[c]) * s[c] : sum * scale;
     }
 }
 
@@ -473,6 +493,7 @@ struct Mat {
     int type = kF16;
     int64_t n_out = 0, n_in = 0;
     bool fp16 = false;   ///< a Q8_0 matrix whose products are FP16 ones: its values through a scratch a product
+    const Clip* clip = nullptr;   ///< a clipped linear's limits (gemma4v's: Projector::clip), else none
 };
 
 constexpr int kChunk = 1024;   // rows a product at most: its input and output buffers are this many rows
@@ -730,6 +751,8 @@ private:
             throw std::runtime_error("the tensor " + name + " has a type this encoder does not read (ggml type " +
                                      std::to_string(info->type) + ")");
         }
+        m.clip = proj_.clip(name);
+        clip_copy_ = clip_copy_ || (m.clip != nullptr && m.type != kF16 && !m.fp16);
         return m;
     }
     Mat mat_f32(const std::vector<float>& v, int64_t n_out, int64_t n_in) {
@@ -776,8 +799,9 @@ private:
     void load_gemma4() {
         const int E = proj_.n_embd, D = proj_.d_head(), P = proj_.patch_size, in = 3 * P * P;
         const bool vit = proj_.kind == ProjectorKind::gemma4v;
-        if (vit && (D != 72 || E != proj_.n_head * D))
-            throw std::runtime_error("its heads are not of a width this encoder's attention kernel takes (72 values)");
+        if (vit && (D > kHeadPad || D % 4 != 0 || D / 4 > kRopeFreqs || E != proj_.n_head * D))
+            throw std::runtime_error("its heads are not of a width this encoder's attention kernel takes (up to 80 "
+                                     "values, in fours)");
         if (measuring_) {
             patch_ = mat_f32_place(E, in);
         } else {
@@ -819,7 +843,7 @@ private:
             l.down = mat(b + "ffn_down.weight", E, n_ff_);
             any_f32_ = any_f32_ || l.down.type == kF32;
         }
-        if (vit) {
+        if (vit && proj_.find("v.std_bias") != nullptr) {   // (mtmd's when both are there)
             std_b_ = vec("v.std_bias", E);
             std_s_ = vec("v.std_scale", E);
         }
@@ -1029,7 +1053,7 @@ private:
         void* const v16 = work((size_t) n_max * H * kHeadPad * 2);
         void* const cs = work((size_t) n_max * kRopeFreqs * 2 * 4);
         void* const xq = any_mmq_ ? work(mmq::q8_bytes(chunk, wide)) : nullptr;
-        void* const c32_in = any_f32_ ? work((size_t) chunk * wide * 4) : nullptr;
+        void* const c32_in = any_f32_ || clip_copy_ ? work((size_t) chunk * wide * 4) : nullptr;
         void* const g32 = gated_ ? work((size_t) chunk * n_ff_ * 4) : nullptr;
         void* const w16 = q8_elems_ > 0 ? work((size_t) q8_elems_ * 2) : nullptr;
         const int64_t ref_b =
@@ -1063,8 +1087,14 @@ private:
     }
 
     // ---- products --------------------------------------------------------------------------------------------------
-    /// y[T][n_out] (rows `ld` apart) = x[T][n_in] (FP32) . w^T
+    /// y[T][n_out] (rows `ld` apart) = x[T][n_in] (FP32) . w^T; a clipped linear's input and output clamped
     void mul(const Mat& w, const float* x, int64_t T, float* y, int64_t ld) {
+        const Clip* c = w.clip;
+        const bool f16 = w.type == kF16 || w.fp16;
+        if (c != nullptr && !f16) {   // (the FP16 products' conversion clamps on its way)
+            k_clamp<<<grid1(T * w.n_in), kThreads, 0, st_>>>(x, c32_in_, T * w.n_in, c->in_lo, c->in_hi);
+            x = c32_in_;
+        }
         if (w.type == kF32) {
             lamina::kernels::Gemm32 p;
             p.x = x;
@@ -1075,13 +1105,17 @@ private:
             p.K = w.n_in;
             p.ldy = ld;
             lamina::kernels::gemm32(p, gsc_, st_);
-        } else if (w.type == kF16 || w.fp16) {
-            k_to_f16<<<grid1(T * w.n_in), kThreads, 0, st_>>>(x, x16_, T * w.n_in);
+        } else if (f16) {
+            if (c != nullptr)
+                k_to_f16_clamp<<<grid1(T * w.n_in), kThreads, 0, st_>>>(x, x16_, T * w.n_in, c->in_lo, c->in_hi);
+            else k_to_f16<<<grid1(T * w.n_in), kThreads, 0, st_>>>(x, x16_, T * w.n_in);
             mul16(w, x16_, T, y, ld);
         } else {
             mmq::quantize(x, nullptr, xq_, kQ8_0, w.n_in, w.n_in, T, st_);
             mctx_->run_dense(w.d, kQ8_0, w.n_out, w.n_in, xq_, T, y, ld, st_);
         }
+        if (c != nullptr)
+            k_clamp_rows<<<grid1(T * w.n_out), kThreads, 0, st_>>>(y, T, w.n_out, ld, c->out_lo, c->out_hi);
     }
     /// the same from FP16 rows, for an FP16 matrix (several of them over one input)
     void mul16(const Mat& w, const __half* x16, int64_t T, float* y, int64_t ld) {
@@ -1501,6 +1535,10 @@ private:
 
     /// c32_ [T][w.n_in] (FP32) through `w` back into c32_ [T][w.n_out]: the input leaves c32_ as FP16 (or q8_1) first
     void mul_into_c32(const Mat& w, int64_t T, int ld) {
+        const Clip* c = w.clip;
+        if (c != nullptr && w.type != kF32) {   // (c32_ is this product's input alone; an FP32 matrix's: mul's)
+            k_clamp<<<grid1(T * w.n_in), kThreads, 0, st_>>>(c32_, c32_, T * w.n_in, c->in_lo, c->in_hi);
+        }
         if (w.type == kF16 || w.fp16) {
             k_to_f16<<<grid1(T * w.n_in), kThreads, 0, st_>>>(c32_, x16_, T * w.n_in);
             mul16(w, x16_, T, c32_, ld);
@@ -1511,7 +1549,10 @@ private:
             ck(cudaMemcpyAsync(c32_in_, c32_, (size_t) T * (size_t) w.n_in * 4, cudaMemcpyDeviceToDevice, st_),
                "an FP32 product's input");
             mul(w, c32_in_, T, c32_, ld);
+            return;
         }
+        if (c != nullptr)
+            k_clamp_rows<<<grid1(T * w.n_out), kThreads, 0, st_>>>(c32_, T, w.n_out, ld, c->out_lo, c->out_hi);
     }
 
     Projector proj_;
@@ -1530,10 +1571,11 @@ private:
     std::vector<void*> work_;     // the buffers (alloc)
     size_t work_bytes_ = 0;
     bool ref_attn_ = false, q8_fp16_ = false;
-    bool any_mmq_ = false;   // a Q8_0 matrix goes through MMQ
-    bool any_f32_ = false;   // an FP32 down matrix (an F32 file's): its in-place product's input needs a copy of its
-                             // own
-    int64_t q8_elems_ = 0;   // the largest Q8_0 matrix multiplied as FP16 values: its values (0: none)
+    bool any_mmq_ = false;     // a Q8_0 matrix goes through MMQ
+    bool clip_copy_ = false;   // a clipped linear not on the FP16 products: its input clamped into c32_in_
+    bool any_f32_ = false;     // an FP32 down matrix (an F32 file's): its in-place product's input needs a copy of its
+                               // own
+    int64_t q8_elems_ = 0;     // the largest Q8_0 matrix multiplied as FP16 values: its values (0: none)
     // the weights
     Mat patch_, patch2_, mm0_, mm1_;   // (patch2_: Qwen's two kernels side by side, a video's pair)
     float* patch_b_ = nullptr;
@@ -1546,7 +1588,7 @@ private:
     float* mm1_b_ = nullptr;
     float* pre_norm_w_ = nullptr;
     std::vector<float> newline_;   // Hy4's newline row (the host's)
-    float* std_b_ = nullptr;       // gemma4v's standardization of its pooled rows
+    float* std_b_ = nullptr;       // gemma4v's standardization of its pooled rows (E2B's and E4B's: none)
     float* std_s_ = nullptr;
     float* patch_norm_[3][2] = {};   // gemma4uv's three LayerNorms (weight, bias): patch, embedding, position
     bool gated_ = false;             // a gated FFN (gemma4v's): its gate's product into g32_
@@ -1560,8 +1602,9 @@ private:
     float* c32_ = nullptr;               // [chunk][wide] a product's output
     lamina::kernels::GemmScratch gsc_;   // the products' scratch (a K split's partial sums)
     __half* x16_ = nullptr;              // [chunk][wide] a product's input
-    float* c32_in_ = nullptr;            // [chunk][wide] an FP32 matrix's in-place product's input (any_f32_)
-    float* g32_ = nullptr;               // [chunk][n_ff] a gated FFN's gate (gated_)
+    float* c32_in_ = nullptr;   // [chunk][wide] an FP32 matrix's in-place product's input (any_f32_), a clipped
+                                // linear's clamped input off the FP16 products (clip_copy_)
+    float* g32_ = nullptr;      // [chunk][n_ff] a gated FFN's gate (gated_)
     __half* q16_ = nullptr;
     __half* k16_ = nullptr;
     __half* v16_ = nullptr;

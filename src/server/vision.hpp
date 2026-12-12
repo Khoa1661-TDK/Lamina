@@ -304,7 +304,7 @@ const char* vision_not_built();
 /// a projector file's type (clip.projector_type; "" for a file that names none or cannot be read)
 std::string projector_type(const std::string& mmproj);
 /// the types the encoder reads: qwen3vl_merger (Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B), hy_v4_flash,
-/// inkling2v (Inkling 2 Mini), gemma4v (Gemma 4 26B-A4B and 31B) and gemma4uv (Gemma 4 12B)
+/// inkling2v (Inkling 2 Mini), gemma4v (Gemma 4 E2B, E4B, 26B-A4B and 31B) and gemma4uv (Gemma 4 12B)
 inline constexpr const char* kProjectorTypes[] = {"qwen3vl_merger", "hy_v4_flash", "inkling2v", "gemma4v", "gemma4uv"};
 /// the encoder's types in words: "qwen3vl_merger, hy_v4_flash, ... and gemma4uv"
 std::string projector_types_text();

@@ -1331,6 +1331,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
       add_executable(media_formats_test tests/server/media_formats_test.cpp)
       target_link_libraries(media_formats_test PRIVATE lamina_server_core)
       add_test(NAME media_formats_test COMMAND media_formats_test)
+      # a projector's header as the encoder reads it: gemma4v's clipped linears and standardization (CPU only)
+      add_executable(projector_test tests/server/projector_test.cpp)
+      target_link_libraries(projector_test PRIVATE lamina_vision)
+      add_test(NAME projector_test COMMAND projector_test)
     endif()
     # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale (CPU only)
     add_executable(http_fresh_test tests/server/http_fresh_test.cpp)
@@ -1385,7 +1389,7 @@ if(LAMINA_BUILD_TESTS)
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test projector_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
              launch_spans_test ngram_rows_test vram_budget_test)
