@@ -2,6 +2,7 @@
 // prompt's read, the picks, the drafter's chain and the speculative window, the state the conversation cache keeps.
 #include "gemma4_engine.hpp"
 
+#include "lamina/core/device_memory.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 
 #include <algorithm>
@@ -28,14 +29,12 @@ bool mmq_takes(const Model& m) {
     return true;
 }
 
-void Engine::init(Model& model, int64_t max_ctx, int prefill) {
+void Engine::init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve) {
     m = &model;
     const Geometry& g = m->g;
     st = lamina::core::stream_new();
     tmax = std::max(kMaxT, prefill);
-    ctx = std::max<int64_t>(kChunkCells, (max_ctx + kChunkCells - 1) / kChunkCells * kChunkCells);
     ring = g.n_swa + kMaxT;
-    chunks_full = (int) (ctx / kChunkCells);
     chunks_swa = (int) ((ring + kChunkCells - 1) / kChunkCells) + 1;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
     size_t q_w = 0, kv_w = 0, kv_swa = 0, ff = 0, hd_most = 0;
@@ -114,6 +113,34 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill) {
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
                      use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)");
     }
+    // the context: --max-context's, else what the free VRAM above the reserve holds, up to the trained context (a
+    // chunk's cells are the full layers' K and V and the decode attention's partials over it)
+    size_t cell_bytes = 0;
+    for (const Layer& L : m->layers)
+        if (L.full) cell_bytes += 2 * (size_t) L.n_kv * L.hd * sizeof(__half);
+    const size_t part_bytes = (size_t) kMaxT * g.n_head * (hd_most + 2) * sizeof(float);   // (a chunk's)
+    if (max_ctx <= 0) {
+        size_t fr = 0, tot = 0;
+        CK(cudaDeviceSynchronize());
+        CK(lamina::core::device_mem_info(&fr, &tot));
+        const size_t ring_bytes = [&] {
+            size_t b = (size_t) chunks_swa * part_bytes;
+            for (const Layer& L : m->layers)
+                if (!L.full) b += 2 * (size_t) L.n_kv * ring * L.hd * sizeof(__half);
+            return b;
+        }();
+        const size_t room = fr > reserve + ring_bytes ? fr - reserve - ring_bytes : 0;
+        max_ctx = std::min<int64_t>(g.n_ctx, (int64_t) (room / (kChunkCells * cell_bytes + part_bytes)) * kChunkCells);
+        if (max_ctx < kChunkCells) {
+            std::fprintf(stderr,
+                         "lamina: the free VRAM (%.2f GiB above the %.2f GiB reserve) holds no context's cells "
+                         "(--max-context N sets one)\n",
+                         (double) room / (1ull << 30), (double) reserve / (1ull << 30));
+            throw lamina::core::Fatal{1};
+        }
+    }
+    ctx = std::max<int64_t>(kChunkCells, (max_ctx + kChunkCells - 1) / kChunkCells * kChunkCells);
+    chunks_full = (int) (ctx / kChunkCells);
     // the decode attention's partials: a window's rows' heads over the most chunks
     const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);
     pacc = dzero<float>(parts * hd_most);

@@ -4,12 +4,14 @@
 #include "gemma4_engine.hpp"
 
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 using lamina::program::serve_print;
 
@@ -291,11 +293,14 @@ struct Serve {
 
 // ------------------------------------------------------------------------------------------------ the command line
 constexpr int kPrefillRows = 1024;   // --prefill's default: the rows a prompt chunk takes
+constexpr int kDraftsPerStep = 3;    // --drafts-per-step's default with a drafter: the fastest on each size (12B, 26B,
+                                     // 31B: 182, 258, 87 tok/s against 161, 251, 79 at 2 drafts and 170, 230, 83 at 4)
 
 struct Args {
     std::string model, tokens, force, dump_full, emb_file, drafter, drafter_flag = lamina::kDrafterFlag;
-    int64_t max_ctx = 32768;
-    int n_gen = 64, drafts = 0, prefill = kPrefillRows;
+    int64_t max_ctx = 0;               // (0: what the free VRAM holds, up to the trained context)
+    std::optional<uint64_t> reserve;   // the VRAM left free (core::gpu_default_reserve's)
+    int n_gen = 64, drafts = kDraftsPerStep, prefill = kPrefillRows;
     bool serve = false, graphs = true, vision = false;
     lamina::core::CacheOptions copt;
 };
@@ -312,7 +317,8 @@ int parse_args(int argc, char** argv, Args& o) {
             return argv[++i];
         };
         if (a == "--native" || a == "--model") o.model = next();
-        else if (a == "--max-context") o.max_ctx = std::atoll(next());
+        else if (a == "--max-context") o.max_ctx = std::max<int64_t>(0, std::atoll(next()));
+        else if (a == "--vram-reserve-mib") o.reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
         else if (a == "--tokens") o.tokens = next();
         else if (a == "--tokens-file") {
             if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
@@ -455,7 +461,10 @@ int run_engine(int argc, char** argv, bool check_only) {
                      "lamina: the model's vocabulary has no <|image|> token, so --vision has no cells to fill\n");
         return 2;
     }
-    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill);
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill,
+           o.reserve.value_or(lamina::core::gpu_default_reserve(dev)));
     E.drafts = m.drafter.on ? o.drafts : 0;
     if (o.serve) {
         Serve sv(E, o.copt);

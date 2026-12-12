@@ -125,9 +125,9 @@ struct Engine {
     cudaGraphExec_t gx[kMaxT + 1] = {};
     cudaGraphExec_t gdraft = nullptr;
 
-    /// The buffers and cells for `max_ctx` cells and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's
-    /// forwards)
-    void init(Model& model, int64_t max_ctx, int prefill);
+    /// The buffers and cells for `max_ctx` cells (0: what the free VRAM above `reserve` holds, up to the trained
+    /// context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's forwards)
+    void init(Model& model, int64_t max_ctx, int prefill, uint64_t reserve);
     void reset();   // a fresh sequence
 
     /// The rows' tokens and position on the device (pinned staging)
