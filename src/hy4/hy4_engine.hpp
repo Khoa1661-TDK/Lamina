@@ -46,6 +46,7 @@
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
+#include "lamina/spec/accept_drafts.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
 #include "ggml.h"
@@ -609,22 +610,11 @@ struct Engine {
         // the token the request's chain picks there, so the text is the one a token at a time gives
         int32_t picks[kMaxT];
         pick_rows(sp, 0, (int) win.size(), P + 1, tail, n_tail, win.data(), picks);
-        bool stopped = false;
-        for (size_t k = 0; k <= w.drafts.size(); ++k) {
-            const int32_t t = picks[k];
-            if (k == w.drafts.size() || t != w.drafts[k]) {
-                w.next = t;
-                break;
-            }
-            ++w.kept;
-            if (!keep(t, (int) k)) {
-                stopped = true;
-                break;
-            }
-        }
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, w.drafts, keep);
+        w.kept = a.kept;
+        w.next = a.stopped ? -2 : a.next;
         cut(P + w.kept + 1);   // the window's rows after the kept drafts out (fewer than kMaxT: no checkpoint)
         rows.assign(win.begin(), win.begin() + 1 + w.kept);
-        if (stopped) w.next = -2;
         return w;
     }
 

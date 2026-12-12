@@ -33,6 +33,7 @@
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
+#include "lamina/spec/accept_drafts.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
@@ -274,21 +275,10 @@ struct Engine : Card {
         forward(T, T);
         int32_t picks[kMaxT];
         sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        bool stopped = false;
-        for (int k = 0; k < T; ++k) {
-            const int32_t t = picks[k];
-            if (k == T - 1 || t != w.drafts[(size_t) k]) {
-                w.next = t;
-                break;
-            }
-            ++w.kept;
-            if (!keep(t, k)) {
-                stopped = true;
-                break;
-            }
-        }
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, w.drafts, keep);
+        w.kept = a.kept;
+        w.next = a.stopped ? -2 : a.next;
         keep_rows(win, w.kept + 1);
-        if (stopped) w.next = -2;
         return w;
     }
     /// After a window: the state takes its first n rows (the rest stay past the position, never read), the drafter's

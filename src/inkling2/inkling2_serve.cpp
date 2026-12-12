@@ -5,6 +5,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/spec/accept_drafts.hpp"
 
 #include <algorithm>
 
@@ -177,27 +178,20 @@ const char* run_windows(Engine& E, Drafts& dr, std::vector<int32_t>& seq, std::v
             }
             std::fflush(dump);
         }
-        int rows = 1;   // the window's rows that stay
-        bool ended = false;
-        int32_t next = picks[0];
-        for (int k = 0; k < (int) drafts.size(); ++k) {
-            if (picks[k] != drafts[(size_t) k]) break;   // (a non-finite row's -1 is no draft: the run ends on it)
-            // draft k is the token picked: emitted, and its row gives the next one
-            ++dr.kept;
+        // a draft that is its row's pick: emitted, and its row gives the next one (a non-finite row's -1 is next: the
+        // run ends on it)
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, [&](int32_t t, int) {
             ++produced;
-            hist.push_back(drafts[(size_t) k]);
-            if (!emit(drafts[(size_t) k])) {
-                ended = true;
-                break;
-            }
-            seq.push_back(drafts[(size_t) k]);
-            if (stays) stays(drafts[(size_t) k]);
-            ++rows;
-            next = picks[k + 1];
-        }
-        E.keep(rows);
-        if (ended) return "";
-        x = next;
+            hist.push_back(t);
+            if (!emit(t)) return false;
+            seq.push_back(t);
+            if (stays) stays(t);
+            return true;
+        });
+        dr.kept += a.kept;
+        E.keep(1 + a.kept - (a.stopped ? 1 : 0));   // (x's row, and the kept drafts' but one that ended the answer)
+        if (a.stopped) return "";
+        x = a.next;
     }
 }
 
