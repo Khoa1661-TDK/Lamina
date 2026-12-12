@@ -3,7 +3,7 @@
 // compile without --use_fast_math, so the two paths' values are the same bits.
 //
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
-// The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs; Q3_K's scales as
+// The ggml authors): dequantize_row_q2_0/q4_0/q4_1/q5_0/q8_0/q2_K/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs; Q3_K's scales as
 // ggml-cuda's dequantize_block_q3_K takes them from the bytes.  The blocks are 2-byte aligned (their sizes are even,
 // their fp16 scales first or last), so a value's bytes come in 16-bit loads.
 #pragma once
@@ -25,6 +25,12 @@ template <> struct Dq8Block<GgmlType::Q2_0> {
 };
 template <> struct Dq8Block<GgmlType::Q4_0> {
     static constexpr int values = 32, bytes = 18;
+};
+template <> struct Dq8Block<GgmlType::Q4_1> {
+    static constexpr int values = 32, bytes = 20;
+};
+template <> struct Dq8Block<GgmlType::Q2_K> {
+    static constexpr int values = 256, bytes = 84;
 };
 template <> struct Dq8Block<GgmlType::Q5_0> {
     static constexpr int values = 32, bytes = 22;
@@ -83,6 +89,20 @@ template <int TYPE> __device__ __forceinline__ void dequant8(const uint8_t* row,
             if constexpr (TYPE == GgmlType::Q4_0) v[k] = (float) (nib - 8) * d;
             else v[k] = d * (float) kDq8Iq4nl[nib];
         }
+    } else if constexpr (TYPE == GgmlType::Q4_1) {   // d m qs[16]: values j, j + 16 in byte j
+        const uint8_t* b = row + (size_t) gi * B::bytes;
+        const float d = dq8_half(b), m = dq8_half(b + 2);
+        const uint64_t q = dq8_ld8(b + 4 + 8 * (piece & 1));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = (float) (piece < 2 ? (dq8_byte(q, k) & 0xF) : (dq8_byte(q, k) >> 4)) * d + m;
+    } else if constexpr (TYPE == GgmlType::Q2_K) {   // scales[16] qs[64] d dmin: a 128-value half's 32 bytes, 2 bits a
+                                                     // value at bit 2 j of the 32 values of plane j
+        const uint8_t* b = row + (size_t) (gi / 8) * B::bytes;
+        const int g = gi % 8, n = g / 4, j = g % 4, sc = b[8 * n + 2 * j + (piece >= 2 ? 1 : 0)];
+        const float dl = dq8_half(b + 80) * (float) (sc & 0xF), ml = dq8_half(b + 82) * (float) (sc >> 4);
+        const uint64_t q = dq8_ld8(b + 16 + 32 * n + 8 * piece);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = dl * (float) ((dq8_byte(q, k) >> (2 * j)) & 3) - ml;
     } else if constexpr (TYPE == GgmlType::Q5_0) {   // d qh[4] qs[16]: value j's fifth bit at bit j of qh
         const uint8_t* b = row + (size_t) gi * B::bytes;
         const float d = dq8_half(b);

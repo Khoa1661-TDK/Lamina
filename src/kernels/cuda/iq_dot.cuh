@@ -1,6 +1,7 @@
 // src/kernels/cuda/iq_dot.cuh - the GGUF formats' dot products against q8_1 activations (one call covers a slice of a
-// block), for iq_kernels.cu and the parity test that keeps its earlier expert kernels: the i-quants, Q5_0, Q5_1, IQ1_S,
-// NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from vecdotq.cuh; and
+// block), for iq_kernels.cu and the parity test that keeps its earlier expert kernels: the i-quants, Q4_1, Q5_0, Q5_1,
+// Q2_K, IQ1_S, NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from vecdotq.cuh;
+// and
 // --expert-math exact's dots against the CPU's activation formats (Q8_K, Q8_0, Q8_1).
 //
 // Transcribed from llama.cpp (ggml/src/ggml-cuda/vecdotq.cuh at the commit in third_party/ggml/VERSION.txt; MIT
@@ -312,6 +313,59 @@ __device__ __forceinline__ float vec_dot_q4_0_q8_1(const void* __restrict__ vbq,
     }
     const float2 ds8 = __half22float2(bq8_1->ds);
     return __half2float(bq4_0->d) * (sumi * ds8.x - (8 * VDR_Q4_0 / QI4_0) * ds8.y);
+}
+
+// Q4_1 (in unsloth's Q4_0 and Q4_1 files of Gemma 4), llama.cpp's weights and VDR; its min times the codes' integer
+// sum, as Q5_1's above.
+constexpr int VDR_Q4_1 = 2;   // VDR_Q4_1_Q8_1_MMVQ
+__device__ __forceinline__ float vec_dot_q4_1_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q4_1* bq4_1 = (const block_q4_1*) vbq + kbx;
+    int sumi = 0, sumu = 0;
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_1; ++i) {
+        const int v = get_int_b4(bq4_1->qs, iqs + i);
+        const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
+        sumi = LAMINA_DP4A((v >> 0) & 0x0F0F0F0F, u0, sumi);
+        sumi = LAMINA_DP4A((v >> 4) & 0x0F0F0F0F, u1, sumi);
+        sumu = LAMINA_DP4A(0x01010101, u1, LAMINA_DP4A(0x01010101, u0, sumu));
+    }
+    const float2 dm4 = __half22float2(bq4_1->dm);
+    const float d8 = __low2float(bq8_1->ds);
+    return sumi * (dm4.x * d8) + sumu * (dm4.y * d8);
+}
+
+// Q2_K (unsloth's UD-Q2_K_XL and UD-IQ2_XXS of Gemma 4), llama.cpp's MMVQ dot and VDR as they are: a call takes 2 x 4
+// bytes of a 128-value half's codes, iqs in 0, 2 .. 14, against the four q8_1 blocks its 2-bit planes meet.
+constexpr int VDR_Q2_K = 2;   // VDR_Q2_K_Q8_1_MMVQ
+__device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q2_K* bq2_K = (const block_q2_K*) vbq + kbx;
+    const int bq8_offset = QR2_K * (iqs / QI8_1), iqs8 = iqs % QI8_1;
+    int v[VDR_Q2_K];
+#pragma unroll
+    for (int j = 0; j < VDR_Q2_K; ++j) v[j] = get_int_b4(bq2_K->qs, iqs + j);
+    // a plane i's scale: byte 2 i + (iqs8 >= QI8_1 / 2) of the half's eight
+    const int sc_shift = 8 * (iqs8 / (QI8_1 / 2));
+    const int scales[2] = {get_int_b4(bq2_K->scales, 2 * (iqs / QI8_1) + 0) >> sc_shift,
+                           get_int_b4(bq2_K->scales, 2 * (iqs / QI8_1) + 1) >> sc_shift};
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR2_K; ++i) {
+        const int sc = scales[i / 2] >> (16 * (i % 2));
+        int sumi_d = 0, sumi_m = 0;
+#pragma unroll
+        for (int j = 0; j < VDR_Q2_K; ++j) {
+            const int u = get_int_b4(bq8_1[bq8_offset + i].qs, iqs8 + j);
+            sumi_d = LAMINA_DP4A((v[j] >> (2 * i)) & 0x03030303, u, sumi_d);
+            sumi_m = LAMINA_DP4A(0x01010101, u, sumi_m);
+        }
+        const float d8 = __low2float(bq8_1[bq8_offset + i].ds);
+        sumf_d += d8 * (sumi_d * (sc & 0xF));
+        sumf_m += d8 * (sumi_m * ((sc >> 4) & 0xF));
+    }
+    const float2 dm2 = __half22float2(bq2_K->dm);
+    return dm2.x * sumf_d - dm2.y * sumf_m;
 }
 
 // Q5_0 down (unsloth's Dynamic 3.1 UD-IQ2_XS, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS), llama.cpp's weights and VDR.  Its -16
@@ -810,6 +864,18 @@ template <> struct Fmt<GgmlType::Q5_0> {
         return vec_dot_q5_0_q8_1(v, y, kbx, iqs);
     }
 };
+template <> struct Fmt<GgmlType::Q4_1> {
+    static constexpr int qk = 32, ipb = QI4_1 / VDR_Q4_1, step = VDR_Q4_1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q4_1_q8_1(v, y, kbx, iqs);
+    }
+};
+template <> struct Fmt<GgmlType::Q2_K> {
+    static constexpr int qk = 256, ipb = QI2_K / VDR_Q2_K, step = VDR_Q2_K;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
+        return vec_dot_q2_K_q8_1(v, y, kbx, iqs);
+    }
+};
 template <> struct Fmt<GgmlType::Q5_1> {
     static constexpr int qk = 32, ipb = QI5_1 / VDR_Q5_1, step = VDR_Q5_1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
@@ -887,7 +953,7 @@ LAMINA_TQP_FMT(GgmlType::TQP7)
     X(GgmlType::Q4_0) X(GgmlType::Q5_0) X(GgmlType::Q5_1) X(GgmlType::Q8_0) X(GgmlType::Q3_K) X(GgmlType::Q4_K) X(GgmlType::Q5_K)        \
     X(GgmlType::Q6_K) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
     X(GgmlType::IQ4_NL) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ4_XS) X(GgmlType::IQ1_M) X(GgmlType::BF16) \
-    X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q2_0) LAMINA_TQP_FMTS(X)
+    X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q2_0) X(GgmlType::Q4_1) X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
 // clang-format on
 
 inline int fmt_qk(int t) {

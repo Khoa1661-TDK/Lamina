@@ -921,7 +921,8 @@ if(LAMINA_ENABLE_CUDA)
     set(_lamina_mmq_inst ${_lamina_tq_dir}/template-instances)
   endif()
   add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
-  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q4_0 q5_0 q5_1 q8_0)
+  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q2_k q3_k q4_k q5_k q6_k q4_0 q4_1 q5_0 q5_1
+           q8_0)
     target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
   endforeach()
   # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,

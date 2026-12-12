@@ -1246,7 +1246,8 @@ bool native_mmvq_supported(int ggml_type) noexcept {
            ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::IQ4_NL || ggml_type == GgmlType::IQ4_XS ||
            ggml_type == GgmlType::Q2_0 || ggml_type == GgmlType::IQ2_XXS || ggml_type == GgmlType::IQ2_XS ||
            ggml_type == GgmlType::IQ3_XXS || ggml_type == GgmlType::IQ3_S || ggml_type == GgmlType::IQ2_S ||
-           ggml_type == GgmlType::IQ1_M;
+           ggml_type == GgmlType::IQ1_M || ggml_type == GgmlType::Q4_1 || ggml_type == GgmlType::Q5_1 ||
+           ggml_type == GgmlType::Q2_K;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -1298,7 +1299,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         case GgmlType::IQ3_XXS:
         case GgmlType::IQ3_S:
         case GgmlType::IQ2_S:
-        case GgmlType::IQ1_M: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::IQ1_M:
+        case GgmlType::Q4_1:
+        case GgmlType::Q5_1:
+        case GgmlType::Q2_K: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
         default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }

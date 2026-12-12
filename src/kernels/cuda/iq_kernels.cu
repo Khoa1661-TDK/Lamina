@@ -1033,6 +1033,8 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case GgmlType::Q4_K: dq_shared<GgmlType::Q4_K>(vx, ibs, y, tid); break;
         case GgmlType::Q5_K: dq_shared<GgmlType::Q5_K>(vx, ibs, y, tid); break;
         case GgmlType::Q4_0: dq_shared<GgmlType::Q4_0>(vx, ibs, y, tid); break;
+        case GgmlType::Q4_1: dq_shared<GgmlType::Q4_1>(vx, ibs, y, tid); break;
+        case GgmlType::Q2_K: dq_shared<GgmlType::Q2_K>(vx, ibs, y, tid); break;
         case GgmlType::Q5_0: dq_shared<GgmlType::Q5_0>(vx, ibs, y, tid); break;
         case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
         case GgmlType::Q8_0: dq_shared<GgmlType::Q8_0>(vx, ibs, y, tid); break;
@@ -1074,7 +1076,8 @@ bool is_iq(int t) {
            t == GgmlType::Q2_0 || t == GgmlType::Q3_K || t == GgmlType::Q4_K || t == GgmlType::Q5_K ||
            t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q4_0 || t == GgmlType::Q5_0 ||
            t == GgmlType::Q5_1 || t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 ||
-           t == GgmlType::NVFP4 || (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
+           t == GgmlType::Q4_1 || t == GgmlType::Q2_K || t == GgmlType::NVFP4 ||
+           (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
 }
 
 }   // namespace
@@ -1098,6 +1101,8 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case GgmlType::Q6_K: return (size_t) (n / 256) * sizeof(block_q6_K);
         case GgmlType::IQ1_S: return (size_t) (n / 256) * sizeof(block_iq1_s);
         case GgmlType::Q4_0: return (size_t) (n / 32) * sizeof(block_q4_0);
+        case GgmlType::Q4_1: return (size_t) (n / 32) * sizeof(block_q4_1);
+        case GgmlType::Q2_K: return (size_t) (n / 256) * sizeof(block_q2_K);
         case GgmlType::Q5_0: return (size_t) (n / 32) * sizeof(block_q5_0);
         case GgmlType::Q5_1: return (size_t) (n / 32) * sizeof(block_q5_1);
         case GgmlType::Q8_0: return (size_t) (n / 32) * sizeof(block_q8_0);
@@ -1126,7 +1131,8 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 /// dense products)
 #define LAMINA_IQ_MMVQ_FMTS(X)                                                                                         \
     X(GgmlType::Q5_1) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
-    X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) LAMINA_TQP_FMTS(X)
+    X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q4_1)     \
+    X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
 // clang-format on
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const int qk = fmt_qk(t);
