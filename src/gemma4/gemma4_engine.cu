@@ -388,8 +388,8 @@ void Engine::ffn(const Layer& L, int li, int T) {
     g4k::k_ple_gate<<<grid1((int64_t) T * P), kThreads, 0, st>>>(fg, ple_in, li, (int) g.n_layers, P, (int64_t) T * P);
     quant(fg, P, T);
     mm(L.ple_proj, mlp, T);
-    g4k::k_layer_end<<<T, kRowThreads, 0, st>>>(x, mlp, nullptr, nullptr, nullptr, L.ple_norm, L.out_scale, w_next,
-                                                h_next, (int) g.n_embd, g.eps);
+    g4k::k_layer_end<<<T, kRowThreads, 0, st>>>(x, mlp, /*w_a=*/nullptr, /*b=*/nullptr, /*w_b=*/nullptr, L.ple_norm,
+                                                L.out_scale, w_next, h_next, (int) g.n_embd, g.eps);
 }
 
 void Engine::ple_inputs(int T) {
@@ -489,9 +489,9 @@ void Engine::draft_step() {
         quant(h, N, 1);
         mm(L.wq, qp, 1);
         // q alone (no K / V of its own): its rows of k_qkv, at the next position
-        g4k::k_qkv<<<dim3((unsigned) L.n_head, 1), L.hd, 0, st>>>(qp, nullptr, nullptr, L.q_norm, nullptr, qr,
-                                                                  cells_of(c), nullptr, nullptr, L.n_head, L.n_kv, L.hd,
-                                                                  L.n_rot, L.theta_scale, L.rope_ff, d_pos, dg.eps);
+        g4k::k_qkv<<<dim3((unsigned) L.n_head, 1), L.hd, 0, st>>>(
+            qp, /*k_in=*/nullptr, /*v_in=*/nullptr, L.q_norm, /*kw=*/nullptr, qr, cells_of(c), /*sk=*/nullptr,
+            /*sv=*/nullptr, L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.rope_ff, d_pos, dg.eps);
         // its cells: the model's up to the position before (d_pos[1]), a window layer's the window's others
         const int window = L.full ? 0 : (int) dg.n_swa - 1, n_chunk = L.full ? chunks_full : chunks_swa;
         at_width(L.hd, [&](auto hd) {
@@ -500,8 +500,8 @@ void Engine::draft_step() {
         });
         quant(att, L.n_head * L.hd, 1);
         mm(L.wo, o, 1);
-        g4k::k_post_attn<<<1, kRowThreads, 0, st>>>(d_x, o, L.post_attn, L.ffn_norm, h, nullptr, nullptr, nullptr,
-                                                    nullptr, N, dg.eps);
+        g4k::k_post_attn<<<1, kRowThreads, 0, st>>>(d_x, o, L.post_attn, L.ffn_norm, h, /*w_h2=*/nullptr,
+                                                    /*h2=*/nullptr, /*w_ri=*/nullptr, /*ri=*/nullptr, N, dg.eps);
         quant(h, N, 1);
         mm(L.gate, fg, 1);
         mm(L.up, fu, 1);
@@ -510,8 +510,8 @@ void Engine::draft_step() {
         mm(L.down, mlp, 1);
         const bool last = li + 1 == D.layers.size();
         const float* w_next = last ? D.out_norm : D.layers[li + 1].attn_norm;
-        g4k::k_layer_end<<<1, kRowThreads, 0, st>>>(d_x, mlp, nullptr, nullptr, nullptr, L.post_ffw, L.out_scale,
-                                                    w_next, last ? d_hn : h, N, dg.eps);
+        g4k::k_layer_end<<<1, kRowThreads, 0, st>>>(d_x, mlp, /*w_a=*/nullptr, /*b=*/nullptr, /*w_b=*/nullptr,
+                                                    L.post_ffw, L.out_scale, w_next, last ? d_hn : h, N, dg.eps);
     }
     // the drafter's head (its own embedding) and its next step's state
     quant(d_hn, N, 1);

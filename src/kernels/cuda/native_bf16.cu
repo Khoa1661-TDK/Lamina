@@ -116,36 +116,43 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+constexpr int64_t kMostInt = std::numeric_limits<int>::max();   // (the kernels' indices)
+
+/// A product's widths as the kernels take them: an even input width, outputs (of every matrix) within int
+void check_widths(const char* what, int64_t n_in, int64_t n_out, int64_t n_out2 = 0) {
+    if (n_in <= 0 || (n_in & 1) != 0 || n_in > kMostInt || n_out <= 0 || n_out2 < 0 || n_out + n_out2 > kMostInt)
+        refuse("%s: require positive even n_in and positive n_out <= INT_MAX", what);
+}
+/// `p`'s address a multiple of `align` (null passes: the caller's null checks are its own)
+bool aligned(const void* p, uintptr_t align) { return reinterpret_cast<uintptr_t>(p) % align == 0; }
+/// The launches' error, the thread's
+void check_launch(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        cuda_failed("%s launch: %s", what, cudaGetErrorString(e));
+}
+
 template <bool F16>
 void f32_mmvf(const char* what, const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
               void* stream) {
-    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 ||
-        n_out > std::numeric_limits<int>::max())
-        throw std::invalid_argument(std::string(what) + ": require positive even n_in and positive n_out <= INT_MAX");
-    if (x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
-        (reinterpret_cast<uintptr_t>(w) & 3u) != 0 || (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
-        throw std::invalid_argument(std::string(what) + ": null or misaligned pointer");
+    check_widths(what, n_in, n_out);
+    if (x == nullptr || w == nullptr || y == nullptr || !aligned(x, 8) || !aligned(w, 4) || !aligned(y, 4))
+        refuse("%s: null or misaligned pointer", what);
     const cudaStream_t st = (cudaStream_t) stream;
     with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(n_in) / kWarpSize, [&](auto warps) {
         constexpr int N = warps * kWarpSize;
         f32_mmvf_kernel<N, F16><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in);
     });
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess) throw std::runtime_error(std::string(what) + " launch: " + cudaGetErrorString(result));
+    check_launch(what);
 }
 
 template <bool F16>
 void f32_mmvf_multi(const char* what, const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
                     int n_tok, void* stream, const uint16_t* w2, float* y2, int64_t n_out2) {
     if (n_tok < 1 || n_tok > kMultiT) refuse("%s: 1..%d activation rows", what, kMultiT);
-    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 || n_out2 < 0 ||
-        n_out + n_out2 > std::numeric_limits<int>::max())
-        throw std::invalid_argument(std::string(what) + ": require positive even n_in and positive n_out <= INT_MAX");
+    check_widths(what, n_in, n_out, n_out2);
     if (x == nullptr || w == nullptr || y == nullptr || (n_out2 > 0 && (w2 == nullptr || y2 == nullptr)) ||
-        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
-        (reinterpret_cast<uintptr_t>(w2) & 3u) != 0 || (reinterpret_cast<uintptr_t>(y) & 3u) != 0 ||
-        (reinterpret_cast<uintptr_t>(y2) & 3u) != 0)
-        throw std::invalid_argument(std::string(what) + ": null or misaligned pointer");
+        !aligned(x, 8) || !aligned(w, 4) || !aligned(w2, 4) || !aligned(y, 4) || !aligned(y2, 4))
+        refuse("%s: null or misaligned pointer", what);
     if (n_tok == 1 && n_out2 == 0) {   // the same sums: a row a block streams the weights faster
         f32_mmvf<F16>(what, x, w, y, n_in, n_out, stream);
         return;
@@ -157,8 +164,7 @@ void f32_mmvf_multi(const char* what, const float* x, const uint16_t* w, float* 
         f32_mmvf_multi_kernel<N, F16>
             <<<blocks, N, 0, st>>>(x, w, y, (int) n_in, (int) n_out, n_tok, w2, y2, (int) n_out2);
     });
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess) throw std::runtime_error(std::string(what) + " launch: " + cudaGetErrorString(result));
+    check_launch(what);
 }
 
 }   // namespace
@@ -174,21 +180,20 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int6
 
 void bf16_expert_mmvf(const uint8_t* w, size_t stride, size_t off, const int32_t* ids, const float* x, int per_row,
                       float* y, int64_t n_in, int64_t n_out, int n_ent, void* stream) {
+    constexpr const char* what = "bf16_expert_mmvf";
     if (n_ent <= 0) return;
-    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 ||
-        n_out > std::numeric_limits<int>::max() || per_row < 1 || (stride & 3u) != 0 || (off & 3u) != 0)
-        throw std::invalid_argument("bf16_expert_mmvf: positive even n_in, n_out, per_row and 4-byte strides");
-    if (w == nullptr || ids == nullptr || x == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(w) & 3u) != 0)
-        throw std::invalid_argument("bf16_expert_mmvf: null or misaligned pointer");
+    if (n_in <= 0 || (n_in & 1) != 0 || n_in > kMostInt || n_out <= 0 || n_out > kMostInt || per_row < 1 ||
+        stride % 4 != 0 || off % 4 != 0)
+        refuse("%s: positive even n_in, n_out, per_row and 4-byte strides", what);
+    if (w == nullptr || ids == nullptr || x == nullptr || y == nullptr || !aligned(w, 4))
+        refuse("%s: null or misaligned pointer", what);
     const cudaStream_t st = (cudaStream_t) stream;
     const dim3 grid((unsigned) ((n_out + kRows - 1) / kRows), (unsigned) n_ent);
     with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(n_in) / kWarpSize, [&](auto warps) {
         constexpr int N = warps * kWarpSize;
         bf16_expert_mmvf_kernel<N><<<grid, N, 0, st>>>(w, stride, off, ids, x, per_row, y, (int) n_in, (int) n_out);
     });
-    const cudaError_t result = cudaGetLastError();
-    if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_expert_mmvf launch: ") + cudaGetErrorString(result));
+    check_launch(what);
 }
 
 void f16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int n_tok,

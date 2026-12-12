@@ -1093,19 +1093,30 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME nvfp4_gemm_parity COMMAND nvfp4_gemm_parity)
 
-  # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): its own engine path, a library `lamina-engine` switches to for
-  # such a model (the family switch at the top of its main) and lamina-q36 wraps on its own; the experts that do not
-  # fit in VRAM run on the CPU pool.  lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
-  add_library(lamina_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp
-              src/qwen35/q36_serve.cpp src/qwen35/q36_load.cpp)
-  target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io
-                        lamina_spec lamina_cards CUDA::cudart_static)
-  add_executable(lamina-q36 src/qwen35/q36_main.cpp)
-  target_link_libraries(lamina-q36 PRIVATE lamina_qwen35 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_qwen35)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_QWEN35=1)
+  # A model family's own engine path: a library `lamina-engine` switches to for a model of its GGUF architecture (the
+  # family switch at the top of its main, LAMINA_HAVE_<FAMILY> in lamina_program) and a binary that wraps it on its
+  # own (`main`); FAST_MATH: its CUDA in fast math, as ggml-cuda (llama.cpp, the reference)
+  function(lamina_engine_path family lib exe main)
+    cmake_parse_arguments(P "FAST_MATH" "" "SOURCES;LIBS" ${ARGN})
+    add_library(${lib} STATIC ${P_SOURCES})
+    target_include_directories(${lib} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                               PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(${lib} PRIVATE ${P_LIBS} CUDA::cudart_static)
+    if(P_FAST_MATH)
+      target_compile_options(${lib} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+    endif()
+    add_executable(${exe} ${main})
+    target_link_libraries(${exe} PRIVATE ${lib} CUDA::cudart_static)
+    target_link_libraries(lamina_program PUBLIC ${lib})
+    target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_${family}=1)
+  endfunction()
+
+  # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): the experts that do not fit in VRAM run on the CPU pool.
+  # lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
+  lamina_engine_path(QWEN35 lamina_qwen35 lamina-q36 src/qwen35/q36_main.cpp
+                     SOURCES src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp src/qwen35/q36_serve.cpp
+                             src/qwen35/q36_load.cpp
+                     LIBS lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_cards)
   add_executable(lamina-q36ref src/qwen35/q36ref.cu)
   target_include_directories(lamina-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina-q36ref PRIVATE lamina_kernels CUDA::cudart_static)
@@ -1120,50 +1131,29 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME safetensors_test COMMAND safetensors_test)
   endif()
 
-  # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
-  # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
-  # reference).
-  add_library(lamina_hy4 STATIC src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp
-              src/hy4/hy4_serve.cpp src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp)
-  target_include_directories(lamina_hy4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec
-                        lamina_engine lamina_mmq lamina_safetensors nlohmann CUDA::cudart_static)
-  target_compile_options(lamina_hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-  add_executable(lamina-hy4 src/hy4/hy4_main.cpp)
-  target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_hy4)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_HY4=1)
+  # Hy4-flash (GGUF architecture hy_v4_flash), in fast math as llama.cpp's PR (the reference)
+  lamina_engine_path(HY4 lamina_hy4 lamina-hy4 src/hy4/hy4_main.cpp FAST_MATH
+                     SOURCES src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp src/hy4/hy4_serve.cpp
+                             src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp
+                     LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_engine
+                          lamina_mmq lamina_safetensors nlohmann)
 
-  # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
-  # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
-  add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
-              src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
-              src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
-              src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp src/inkling2/inkling2_load.cpp)
-  target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
-                        lamina_serve_io lamina_cards lamina_mmq lamina_spec lamina_safetensors CUDA::cudart_static)
-  target_compile_options(lamina_inkling2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-  add_executable(lamina-inkling2 src/inkling2/inkling2_main.cpp)
-  target_link_libraries(lamina-inkling2 PRIVATE lamina_inkling2 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_inkling2)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_INKLING2=1)
+  # Inkling 2 (GGUF architectures inkling2 and inkling2_loop)
+  lamina_engine_path(INKLING2 lamina_inkling2 lamina-inkling2 src/inkling2/inkling2_main.cpp FAST_MATH
+                     SOURCES src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
+                             src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
+                             src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
+                             src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp
+                             src/inkling2/inkling2_load.cpp
+                     LIBS lamina_core lamina_engine lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_cards
+                          lamina_mmq lamina_spec lamina_safetensors)
 
-  # Gemma 4 (GGUF architecture gemma4): its own engine path, a library `lamina-engine` switches to for such a model,
-  # and lamina-gemma4 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
-  add_library(lamina_gemma4 STATIC src/gemma4/gemma4_engine.cu src/gemma4/gemma4_engine.cpp
-              src/gemma4/gemma4_serve.cpp src/gemma4/gemma4_load.cpp)
-  target_include_directories(lamina_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_gemma4 PRIVATE lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq
-                        lamina_spec lamina_cards CUDA::cudart_static)
-  target_compile_options(lamina_gemma4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-  add_executable(lamina-gemma4 src/gemma4/gemma4_main.cpp)
-  target_link_libraries(lamina-gemma4 PRIVATE lamina_gemma4 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_gemma4)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_GEMMA4=1)
+  # Gemma 4 (GGUF architecture gemma4)
+  lamina_engine_path(GEMMA4 lamina_gemma4 lamina-gemma4 src/gemma4/gemma4_main.cpp FAST_MATH
+                     SOURCES src/gemma4/gemma4_engine.cu src/gemma4/gemma4_engine.cpp src/gemma4/gemma4_serve.cpp
+                             src/gemma4/gemma4_load.cpp
+                     LIBS lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq lamina_spec
+                          lamina_cards)
 endif()
 
 if(LAMINA_BUILD_TESTS)
