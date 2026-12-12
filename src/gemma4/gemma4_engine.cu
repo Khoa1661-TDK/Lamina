@@ -79,6 +79,9 @@ void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T,
 /// of two); the 256-wide (the window layers': 2 query heads a KV head over the window) a warp a row's head
 /// (k_attn_dec), where m-tiles would stay mostly empty and run slower, in chunks of kSwaChunkCells (the fastest decodes
 /// at long contexts).
+// k_fa_dec masks a tile only where the rows' bounds cross it: a chunk's cells are whole tiles, or the zeros past a
+// partial tile's cells would enter the sums
+static_assert(kChunkCells % g4fa::kDecBc == 0 && kSwaChunkCells % g4fa::kDecBc == 0, "a decode chunk in whole tiles");
 template <int HD>
 void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
