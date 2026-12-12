@@ -42,13 +42,12 @@ __device__ __forceinline__ float swiglu_l(float g, float u, float lim) {
     return silu_fast(g) * u;
 }
 
-/// A layout's activation of a gate and an up value: SwiGLU, (act 1, Inkling 2's) the gate capped at beta and up at
-/// lbeta, beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta), or (act 2, Gemma 4's) ggml's tanh GELU of the gate
-/// times up
+/// A layout's activation of a gate and an up value (ExpertAct): SwiGLU, Inkling 2's (the gate capped at beta and up
+/// at lbeta), or ggml's tanh GELU of the gate times up
 __device__ __forceinline__ float expert_act(float g, float u, const NativeExpertLayout& L) {
-    if (L.act == 1)
+    if (L.act == ExpertAct::inkling)
         return L.act_beta * tanhf(g / L.act_beta) / (1.0f + __expf(-g)) * (L.act_lbeta * tanhf(u / L.act_lbeta));
-    if (L.act == 2) return gelu_tanh(g) * u;
+    if (L.act == ExpertAct::gelu) return gelu_tanh(g) * u;
     return swiglu_l(g, u, L.swiglu_limit);
 }
 /// A blob's two scales (its gate/up rows' products, its down rows'), or 1: `which` 0 or 1
@@ -622,7 +621,7 @@ __global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x
 // clang-format on
 /// a layout's gate/up rows' calls for native_gus_sub_kernel (80 or 64), or 0: the generic kernel
 int gu_sub_ns(const NativeExpertLayout& L) {
-    if (L.act != 0 || L.scale_off != 0) return 0;
+    if (L.act != ExpertAct::swiglu || L.scale_off != 0) return 0;
     switch (L.gu_type) {
         // clang-format off
 #define LAMINA_GU_SUB(T) case T:
@@ -1361,10 +1360,10 @@ struct Grouped {
     void validate() const {
         // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
         const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
-        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || L.act != 0 ||
-                      L.scale_off != 0)) {
+        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) ||
+                      L.act != ExpertAct::swiglu || L.scale_off != 0)) {
             refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
-                   L.d_act, L.gu_type, L.d_type, L.act);
+                   L.d_act, L.gu_type, L.d_type, (int) L.act);
         }
         if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
             refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
@@ -1405,10 +1404,10 @@ struct Grouped {
                    L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock,
                    (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
         }
-        if (L.act != 0 || L.scale_off != 0)
+        if (L.act != ExpertAct::swiglu || L.scale_off != 0)
             refuse("native_expert_grouped: the folded kernels take SwiGLU without per-expert scales (act %d, scales "
                    "at %zu)",
-                   L.act, L.scale_off);
+                   (int) L.act, L.scale_off);
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
         const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);

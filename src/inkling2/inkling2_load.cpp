@@ -184,7 +184,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         const lamina::TensorInfo* td = gm.find(p + "ffn_down_exps.weight");
         // (a format the expert kernels read at this geometry, E blobs of the layout's rows: inkling2_file_problem)
         y.gl = K::native_expert_layout((int) tg->type, (int) td->type, N, g.n_ff);
-        y.gl.act = 1;
+        y.gl.act = K::ExpertAct::inkling;
         y.gl.act_beta = g.situ_beta;
         y.gl.act_lbeta = g.situ_lbeta;
         const bool scaled = gm.find(p + "ffn_gate_up_exps.scale") || gm.find(p + "ffn_down_exps.scale");
@@ -431,7 +431,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
                                      why.c_str());
                         n_must += E;
                     }
-                    y.fmt.act = 1;
+                    y.fmt.act = K::ExpertAct::inkling;
                     y.fmt.act_beta = g.situ_beta;
                     y.fmt.act_lbeta = g.situ_lbeta;
                     y.fmt.scale_off = y.gl.scale_off;

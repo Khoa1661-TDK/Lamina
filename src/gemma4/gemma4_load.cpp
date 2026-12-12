@@ -116,7 +116,7 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err
     const lamina::TensorInfo* tg = L.find(p + "ffn_gate_up_exps.weight");
     const lamina::TensorInfo* td = L.find(p + "ffn_down_exps.weight");
     y.gl = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp);
-    y.gl.act = 2;   // GELU(gate) * up
+    y.gl.act = lamina::kernels::ExpertAct::gelu;
     y.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, 256);
     const uint8_t* gu = L.host(p + "ffn_gate_up_exps.weight");
     const uint8_t* dn = L.host(p + "ffn_down_exps.weight");

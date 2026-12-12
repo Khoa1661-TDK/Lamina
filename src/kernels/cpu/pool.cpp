@@ -639,7 +639,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::native_gu_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (q2_native_kernels(nfmt_->gu_type, nfmt_->n_embd) && nfmt_->act == 0 && mjobs_[e].act[0] != nullptr) {
+    if (q2_native_kernels(nfmt_->gu_type, nfmt_->n_embd) && nfmt_->act == ExpertAct::swiglu &&
+        mjobs_[e].act[0] != nullptr) {
         // a native Q2_0 pack whose jobs carry the Q2_0 kernels' activations (expert_source's): gate and up rows on
         // the Q2_0 kernels, the gate rows into the expert's intermediate and the up rows beside them, as wide as
         // native_fmt lets a layer be, then SwiGLU.  Jobs with the native activations alone (MissJobs': the qwen35

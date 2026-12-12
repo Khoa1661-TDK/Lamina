@@ -9,6 +9,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/expert_act.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -48,13 +49,13 @@ struct NativeFmt {
     const float *gu_signs = nullptr, *d_signs = nullptr;   ///< their sign vectors (null: identity)
     /// SwiGLU's clamp (Hy4-flash's routed experts: silu(min(g, L)) * clamp(u, -L, L), ggml_swiglu_clamp); 0: none
     float swiglu_limit = 0.f;
-    /// 1: Inkling 2's activation in SwiGLU's place, beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)
-    int act = 0;
+    /// SwiGLU, or Inkling 2's activation in its place (GELU's experts are the GPU's alone)
+    ExpertAct act = ExpertAct::swiglu;
     float act_beta = 0.f, act_lbeta = 0.f;
     /// > 0: two floats there in the blob, the scales of its gate/up and of its down rows' products (NVFP4's
-    /// per-expert scales, as the GPU's NativeExpertLayout::scale_off), with act 1 (the SwiGLU rows read none).  The
-    /// gate/up rows take theirs before the activation; the down rows' products are left without (the caller's,
-    /// where it sums the experts' rows).
+    /// per-expert scales, as the GPU's NativeExpertLayout::scale_off), with Inkling 2's act (the SwiGLU rows read
+    /// none).  The gate/up rows take theirs before the activation; the down rows' products are left without (the
+    /// caller's, where it sums the experts' rows).
     size_t scale_off = 0;
     /// --expert-math exact, the run's for every layer (false: fast, the default).  The CPU pool always runs ggml's own
     /// contract (the vec_dot types above); this decides what the GPU does with the experts it holds:

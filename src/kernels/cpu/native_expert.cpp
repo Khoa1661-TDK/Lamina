@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -39,9 +40,14 @@ void init_once() {
     std::call_once(once, [] { ggml_cpu_init(); });
 }
 
-// Inkling 2's activation in SwiGLU's place (NativeFmt::act 1)
+// Inkling 2's activation in SwiGLU's place (ExpertAct::inkling)
 inline float inkling_act(float g, float u, float beta, float lbeta) {
     return beta * std::tanh(g / beta) / (1.f + std::exp(-g)) * (lbeta * std::tanh(u / lbeta));
+}
+
+[[noreturn]] void refuse_act(const char* who) {
+    std::fprintf(stderr, "lamina: %s given GELU experts, which the GPU's kernels alone run\n", who);
+    std::abort();
 }
 
 // The kernels this CPU runs and the switches leave on, read once: what native_fmt picks from and the quantizers call.
@@ -410,7 +416,8 @@ void dot_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1) {
     check_group(nt, "native_gu_rows");
-    if (f.act == 1) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
+    if (f.act == ExpertAct::gelu) refuse_act("native_gu_rows");
+    if (f.act == ExpertAct::inkling) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
         float sc = 1.f;
         if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
         dot_gu_rows(f, blob, act, nt, ff, r0, r1, [sc, beta = f.act_beta, lbeta = f.act_lbeta](float g, float u) {
