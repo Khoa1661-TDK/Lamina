@@ -9,6 +9,7 @@
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -40,41 +41,19 @@ template <class F> void at_width(int hd, F&& f) {
 
 static_assert(sizes::kWindowPicks == K::kGroupRankEntries, "a window's picks: group_rank's block");
 
-constexpr int kMostDevices = 64;   // the devices a kernel's per-device setup tells apart
-
-/// The current device, for a kernel's setup of its own on each (its attributes are a device's)
-int setup_device() {
-    int dev = 0;
-    CK(cudaGetDevice(&dev));
-    if (dev >= kMostDevices) {
-        std::fprintf(stderr, "lamina: GPU %d: Gemma 4's path tells %d GPUs apart\n", dev, kMostDevices);
-        throw lamina::core::Fatal{1};
-    }
-    return dev;
-}
-
-/// The (row, head) pairs a decode attention block takes: 16 warps at most, and the shared memory the device gives
+/// The (row, head) pairs a decode attention block takes: 16 warps at most, and the shared memory the device gives (its
+/// opt-in set with them), once a device
 template <int HD> int attn_pairs() {
-    static int n[kMostDevices] = {};
-    const int dev = setup_device();
-    if (n[dev] == 0) {
+    static K::PerDevice<int> of_device;
+    return of_device.get("Gemma 4's decode attention", [](int dev) {
         int most = 0;
         CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         const int fit = (int) (((size_t) most - g4k::attn_smem<HD>(0)) / (HD * sizeof(float)));
         const int pairs = std::max(1, std::min(16, fit));
         CK(cudaFuncSetAttribute(g4k::k_attn_dec<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) g4k::attn_smem<HD>(pairs)));
-        n[dev] = pairs;
-    }
-    return n[dev];
-}
-
-/// f() once on each device (a kernel's attribute set where it runs)
-template <class F> void once_per_device(bool (&done)[kMostDevices], F f) {
-    const int dev = setup_device();
-    if (done[dev]) return;
-    f();
-    done[dev] = true;
+        return pairs;
+    });
 }
 
 /// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block: its dynamic shared memory
@@ -82,11 +61,8 @@ template <class F> void once_per_device(bool (&done)[kMostDevices], F f) {
 template <int HD, int MT>
 void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int chunk,
                 int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
-    static bool set[kMostDevices] = {};
-    once_per_device(set, [] {
-        CK(cudaFuncSetAttribute(g4fa::k_fa_dec<HD, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) sizeof(g4fa::DecSmem<HD, MT>)));
-    });
+    static K::SmemOnce smem;
+    smem(g4fa::k_fa_dec<HD, MT>, (int) sizeof(g4fa::DecSmem<HD, MT>), "Gemma 4's decode attention");
     const int rows = T * (H / HKV);
     const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + 16 * MT - 1) / (16 * MT)));
     g4fa::k_fa_dec<HD, MT><<<grid, g4fa::dec_threads<HD, MT>(), sizeof(g4fa::DecSmem<HD, MT>), st>>>(
@@ -121,11 +97,8 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
 template <int HD, bool PICTURES>
 void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
                const int32_t* see, cudaStream_t st) {
-    static bool set[kMostDevices] = {};
-    once_per_device(set, [] {
-        CK(cudaFuncSetAttribute(g4fa::k_fa<HD, PICTURES>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) sizeof(g4fa::Smem<HD>)));
-    });
+    static K::SmemOnce smem;
+    smem(g4fa::k_fa<HD, PICTURES>, (int) sizeof(g4fa::Smem<HD>), "Gemma 4's prompt attention");
     const int tt = g4fa::rows<HD>() / (H / HKV);
     g4fa::k_fa<HD, PICTURES>
         <<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, sizeof(g4fa::Smem<HD>), st>>>(
