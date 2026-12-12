@@ -154,67 +154,45 @@ bool ple_table(Loader& L, Model& m) {
     return true;
 }
 
-constexpr int64_t kPlanCells = 32768;   // the context a split's plan keeps room for where --max-context names none
-
 /// The layer split (m.stage_dev, m.stage_end) by `where`: its layer counts, else the fewest of its GPUs that hold the
 /// model, each its share by its room (split_stages): its free VRAM less its reserve and the engine's buffers there
 /// (Engine::card_bytes at a prompt chunk of where.chunk rows and where.ctx cells, kPlanCells where it names none), a
-/// layer's weights and its cells, the last GPU the embedding and the drafter too.  E2B and E4B stay on one GPU (their
-/// per-layer inputs and shared cells cross every layer).
+/// layer's weights and its cells, the last GPU the embedding and the drafter too.  E2B and E4B stay on one GPU
+/// (one_card).
 bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, uint64_t draft_bytes,
                  std::string& err) {
     const Geometry& g = m.g;
     const int nl = (int) g.n_layers;
     const std::vector<int> devs = where.devs.empty() ? std::vector<int>{current_device()} : where.devs;
-    const bool one_only = g.n_ple > 0 || g.n_kv_layers < g.n_layers;
-    if (one_only && !where.split.empty()) {
+    if (one_card(g) && !where.split.empty()) {
         err = "--layer-split: Gemma 4 E2B's and E4B's layers stay on one GPU";
         return false;
     }
     m.stage_dev = {devs[0]};
     m.stage_end = {nl};
-    if (devs.size() == 1 || one_only) return true;
-    // the drafter reads the last window and full layers' cells: the last GPU takes them
-    const int last_from = draft_bytes > 0 ? (int) std::min(g.last_full(), g.last_swa()) : nl - 1;
+    if (devs.size() == 1 || one_card(g)) return true;
+    const int last_from = last_card_from(g, draft_bytes > 0);
     std::vector<int> ends;
     if (!where.split.empty()) {
-        if (where.split.size() != devs.size()) {
-            err = "--layer-split takes a layer count for every GPU (" + std::to_string(devs.size()) + ")";
-            return false;
-        }
-        int end = 0;
-        for (const int c : where.split) {
-            if (c < 1) {
-                err = "--layer-split: every GPU takes at least one layer";
-                return false;
-            }
-            ends.push_back(end += c);
-        }
-        if (end != nl || ends.size() < 2 || ends[ends.size() - 2] > last_from) {
-            err = end != nl ? "--layer-split: the counts add up to " + std::to_string(end) + " layers, the model has " +
-                                  std::to_string(nl)
-                            : "--layer-split: the last GPU takes the layers from " + std::to_string(last_from) +
-                                  " on (the drafter reads their cells)";
-            return false;
-        }
+        ends = counted_stages(where.split, devs.size(), nl, last_from, err);
+        if (ends.empty()) return false;
     } else {
         const int64_t cells = where.ctx > 0 ? where.ctx : std::min<int64_t>(g.n_ctx, kPlanCells);
-        const int64_t ring = g.n_swa + kMaxT;
         std::vector<uint64_t> cost((size_t) nl, 0);
         uint64_t last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * 4;   // (the logits too)
-        bool floats = false, bf16_experts = false;
+        bool floats = false, bf16_experts = false;   // (as init finds them: the router is read as floats)
         for (size_t si = 0; si < gm.size(); ++si)
             for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
                 const uint64_t b = lamina::tensor_payload_bytes(t);
                 const bool f16 = t.type == lamina::GgmlType::F16 || t.type == lamina::GgmlType::BF16,
-                           exps = t.name.find("_exps") != std::string::npos;
-                floats = floats || (f16 && t.shape.size() == 2 && !exps);
-                bf16_experts = bf16_experts || (f16 && exps);
+                           exps = t.name.find("_exps") != std::string::npos,
+                           router = t.name.find("ffn_gate_inp") != std::string::npos;
+                floats = floats || (f16 && t.shape.size() == 2 && !exps && !router);
+                bf16_experts = bf16_experts || (t.type == lamina::GgmlType::BF16 && exps);
                 if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < nl) cost[(size_t) l] += b;
                 else last += b;
             }
-        for (int l = 0; l < nl; ++l)
-            cost[(size_t) l] += 2ull * g.kv_width(l) * sizeof(__half) * (uint64_t) (g.full(l) ? cells : ring);
+        for (int l = 0; l < nl; ++l) cost[(size_t) l] += cell_bytes(g, l) * (uint64_t) (g.full(l) ? cells : 1);
         std::vector<uint64_t> room;
         for (size_t i = 0; i < devs.size(); ++i) {
             CK(cudaSetDevice(devs[i]));

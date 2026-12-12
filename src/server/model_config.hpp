@@ -49,9 +49,11 @@ struct ModelFacts {
     uint64_t ring_bytes = 0, full_query_width = 0;
     uint64_t host_bytes = 0;   ///< Gemma 4 E2B and E4B: their per-layer inputs' table, which the engine keeps in RAM
     /// Gemma 4 (`layer_bytes` too): a layer's own K and V a cell (a full layer's) or over its ring (a window layer's),
-    /// and the first layer whose cells its drafter reads (a layer split's last card takes it and those after it)
+    /// the first layer whose cells its drafter reads (a layer split's last card takes it and those after it), and
+    /// whether its layers stay on one GPU (E2B, E4B: gemma4::one_card)
     std::vector<uint64_t> layer_cell_bytes, layer_ring_bytes;
     int64_t draft_from = -1;
+    bool one_card = false;
     int loop_first = -1, loop_last = -1;
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
 };

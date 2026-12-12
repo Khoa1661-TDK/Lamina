@@ -1,11 +1,13 @@
 // tests/core/gemma4_split_test.cpp - Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp): the fewest cards that
 // hold the layers, each card's bytes in proportion to its room, the drafter's layers on the last card, and on random
-// layers and rooms the spread within every card's room on fill_stages' cards.  CPU only.
+// layers and rooms the spread within every card's room on fill_stages' cards; the rings, cells, one-card rule and
+// --layer-split counts both plans size it by.  CPU only.
 #include "lamina/gemma4/split.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 using lamina::gemma4::fill_stages;
@@ -49,6 +51,34 @@ int main() {
     check(split_stages(ten, {4, 4}, 0, 9).empty() && fill_stages(ten, {4, 4}, 0, 9).empty(),
           "cards that do not hold the layers: none");
     check(split_stages(ten, {0, 12}, 0, 9).empty(), "a first card that holds no layer: none");
+
+    // the facts both plans size a split by: six layers, a full one in three, 2 K/V heads of 256 (full) and 128 wide
+    lamina::gemma4::Geometry g;
+    g.n_layers = g.n_kv_layers = 6;
+    g.swa = {1, 1, 0, 1, 1, 0};
+    g.n_head_kv.assign(6, 2);
+    g.dim_full = 256;
+    g.dim_swa = 128;
+    g.n_swa = 512;
+    const int64_t ring = 512 + lamina::kernels::kMmvqMaxCols;
+    check(lamina::gemma4::ring_cells(g) == ring, "a window layer's ring: its window and a window's rows");
+    check(lamina::gemma4::cell_bytes(g, 2) == 2 * 2 * 256 * 2 &&
+              lamina::gemma4::cell_bytes(g, 0) == 2 * 2 * 128 * 2 * ring,
+          "a full layer's K and V a cell, a window layer's over its ring");
+    check(lamina::gemma4::last_card_from(g, true) == 4 && lamina::gemma4::last_card_from(g, false) == 5,
+          "the last card: from the drafter's layers with one, else the last layer");
+    check(!lamina::gemma4::one_card(g), "a model without per-layer inputs or shared cells splits");
+    g.n_kv_layers = 4;   // (E2B's and E4B's last layers read others' cells)
+    check(lamina::gemma4::one_card(g) && lamina::gemma4::cell_bytes(g, 4) == 0,
+          "shared cells: one card, no cells of the readers' own");
+    std::string err;
+    check(lamina::gemma4::counted_stages({2, 4}, 2, 6, 4, err) == Ends({2, 6}) && err.empty(), "--layer-split 2,4");
+    check(lamina::gemma4::counted_stages({5, 1}, 2, 6, 4, err).empty() && !err.empty(),
+          "--layer-split: the drafter's layers off the last card refused");
+    err.clear();
+    check(lamina::gemma4::counted_stages({2, 3}, 2, 6, 5, err).empty() && !err.empty(), "--layer-split: 5 of 6 layers");
+    err.clear();
+    check(lamina::gemma4::counted_stages({6}, 2, 6, 5, err).empty() && !err.empty(), "--layer-split: a count short");
 
     // random layers and rooms: the spread on fill_stages' cards, within each card's room
     std::mt19937 rng(7);

@@ -198,13 +198,13 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
                                 gemma4::read_geometry(f, g).empty()) {
             m.layer_cell_bytes.assign((size_t) g.n_layers, 0);
             m.layer_ring_bytes.assign((size_t) g.n_layers, 0);
-            for (int64_t l = 0; l < g.n_kv_layers; ++l) {   // (E2B's and E4B's later layers read these layers' cells)
-                const uint64_t pair = 2 * (uint64_t) g.kv_width(l) * sizeof(uint16_t);
-                (g.full(l) ? m.layer_cell_bytes : m.layer_ring_bytes)[(size_t) l] = g.full(l) ? pair : pair * g.n_swa;
-                if (g.full(l)) m.cell_bytes_fp16 += pair;
-                else m.ring_bytes += pair * (uint64_t) g.n_swa;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const uint64_t b = gemma4::cell_bytes(g, l);
+                (g.full(l) ? m.layer_cell_bytes : m.layer_ring_bytes)[(size_t) l] = b;
+                (g.full(l) ? m.cell_bytes_fp16 : m.ring_bytes) += b;
             }
-            m.draft_from = std::min(g.last_full(), g.last_swa());
+            m.draft_from = gemma4::last_card_from(g, true);
+            m.one_card = gemma4::one_card(g);
             m.full_query_width = (uint64_t) g.q_width(g.last_full());
             if (const TensorInfo* t = f.find("per_layer_token_embd.weight")) m.host_bytes = tensor_payload_bytes(*t);
         }
@@ -583,8 +583,6 @@ constexpr double kEncoderSlackMiB = 64.0;   // beside the image encoder's projec
 // verify window's 8 rows' query values, and two, a 256-cell chunk
 constexpr double kGemma4BesideGiB = 1.9;
 constexpr double kGemma4PartsPerCell = 8.0 / 256.0;
-constexpr double kGemma4PlanCells = 32768;   // the context a layer split's plan keeps room for without --max-context
-                                             // (src/gemma4/gemma4_load.cpp's kPlanCells)
 
 /// "1,048,576"
 std::string with_commas(int64_t n) {
@@ -997,7 +995,7 @@ void ModelReport::read_kept() {
 
 void ModelReport::gemma4() {
     // Gemma 4: the whole model, its drafter and the context's cells on its card, or its layers split over the fewest
-    // of its cards that hold them at --max-context's cells, else kGemma4PlanCells (the engine's plan,
+    // of its cards that hold them at --max-context's cells, else gemma4::kPlanCells (the engine's plan,
     // lamina/gemma4/split.hpp; E2B and E4B on one card); without --max-context the start takes what the cards' room
     // above their reserves holds, up to the trained context
     const EngineArgs ea(engine_args(c));
@@ -1013,7 +1011,7 @@ void ModelReport::gemma4() {
     std::vector<const GpuInfo*> cards;   // (the split's candidates, the main card first)
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) cards.push_back(g);
-    if (m.host_bytes > 0 || m.layer_cell_bytes.size() != m.layer_bytes.size()) cards.resize(1);
+    if (m.one_card || m.layer_cell_bytes.size() != m.layer_bytes.size()) cards.resize(1);   // (or its layers unread)
     // the pictures' encoder: its projector on its card, which the start finds taken (Gemma 4's engine lends none)
     const json& vis = jget(c, "vision");
     int enc_card = -1;
@@ -1023,7 +1021,7 @@ void ModelReport::gemma4() {
         enc_bytes = (double) fs::file_size(u8_path(jstr(vis, "mmproj")), ec) + kEncoderSlackMiB * kMiB;
     }
     const double part = (double) m.full_query_width * 4 * kGemma4PartsPerCell;   // a cell's partial sums, a card
-    const double plan_cells = set.empty() ? std::min(whole, kGemma4PlanCells) : std::atof(set.c_str());
+    const double plan_cells = set.empty() ? std::min(whole, (double) gemma4::kPlanCells) : std::atof(set.c_str());
     std::vector<uint64_t> rooms_at, cost;   // each card's room past its reserve and the engine's buffers; a layer's
                                             // bytes
     for (size_t i = 0; i < cards.size(); ++i) {
@@ -1044,8 +1042,8 @@ void ModelReport::gemma4() {
                        (uint64_t) ((double) m.layer_cell_bytes[l] * plan_cells));
     }
     const uint64_t last = m.bytes - m.host_bytes - layers + (uint64_t) draft_bytes;   // (the embedding, the drafter)
-    std::vector<int> ends =
-        cost.empty() ? std::vector<int>{} : gemma4::split_stages(cost, rooms_at, last, (int) m.draft_from);
+    const int last_from = draft_file.empty() ? (int) cost.size() - 1 : (int) m.draft_from;   // (last_card_from)
+    std::vector<int> ends = cost.empty() ? std::vector<int>{} : gemma4::split_stages(cost, rooms_at, last, last_from);
     const double on_card = (double) (m.bytes - m.host_bytes);
     if (ends.empty() && cards.size() > 1) {   // no split over them holds it
         std::string names;

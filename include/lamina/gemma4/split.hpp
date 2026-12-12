@@ -1,13 +1,63 @@
 // include/lamina/gemma4/split.hpp - Gemma 4's layer split over GPUs: the fewest cards that hold the layers, each
-// card's share in proportion to its room (the engine's plan, src/gemma4/gemma4_load.cpp, and lamina check's,
-// src/server/model_config.cpp).
+// card's share in proportion to its room, and the facts both plans size it by (the engine's,
+// src/gemma4/gemma4_load.cpp, and lamina check's, src/server/model_config.cpp).  Header-only and GPU-free.
 #pragma once
+
+#include "lamina/gemma4/geometry.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace lamina::gemma4 {
+
+inline constexpr int64_t kPlanCells = 32768;   ///< the context a split's plan keeps room for without --max-context
+
+/// E2B and E4B stay on one GPU: their per-layer inputs and the cells their last layers share cross every layer
+inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < g.n_layers; }
+
+/// A window layer's cells: its window and a decode or verify forward's rows past it
+inline int64_t ring_cells(const Geometry& g) { return g.n_swa + lamina::kernels::kMmvqMaxCols; }
+
+/// Layer l's own K and V in FP16: a cell's (a full layer's) or its ring's (a window layer's); none where it reads
+/// another layer's cells
+inline uint64_t cell_bytes(const Geometry& g, int64_t l) {
+    return l < g.n_kv_layers ? 2 * (uint64_t) g.kv_width(l) * sizeof(uint16_t) * (g.full(l) ? 1 : ring_cells(g)) : 0;
+}
+
+/// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their
+/// cells), else the last alone
+inline int last_card_from(const Geometry& g, bool drafter) {
+    return (int) (drafter ? std::min(g.last_full(), g.last_swa()) : g.n_layers - 1);
+}
+
+/// --layer-split's layer counts, a GPU each, as the stages' ends; empty with `err` where they do not split the model
+inline std::vector<int> counted_stages(const std::vector<int>& counts, size_t n_gpus, int n_layers, int last_from,
+                                       std::string& err) {
+    if (counts.size() != n_gpus) {
+        err = "--layer-split takes a layer count for every GPU (" + std::to_string(n_gpus) + ")";
+        return {};
+    }
+    std::vector<int> ends;
+    int end = 0;
+    for (const int c : counts) {
+        if (c < 1) {
+            err = "--layer-split: every GPU takes at least one layer";
+            return {};
+        }
+        ends.push_back(end += c);
+    }
+    if (end != n_layers)
+        err = "--layer-split: the counts add up to " + std::to_string(end) + " layers, the model has " +
+              std::to_string(n_layers);
+    else if (ends.size() < 2 || ends[ends.size() - 2] > last_from)
+        err = "--layer-split: the last GPU takes the layers from " + std::to_string(last_from) +
+              " on (the drafter reads their cells)";
+    if (!err.empty()) return {};
+    return ends;
+}
 
 /// The stages' ends (the layer after each card's last) on the fewest of the cards, in order, whose room (bytes) holds
 /// the layers, layer l taking cost[l]: each card but the last filled in turn while a layer remains for every card

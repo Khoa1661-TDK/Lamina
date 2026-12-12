@@ -6,6 +6,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/gemma4/split.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 
 #include <algorithm>
@@ -162,7 +163,7 @@ uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx, bool float_ma
     probe.bf16_experts = bf16_experts;
     CountBytes c;
     probe.row_buffers(rows, c);
-    const int64_t ring = m.g.n_swa + kMaxT;
+    const int64_t ring = ring_cells(m.g);
     return c.bytes + partial_bytes(m, ctx, (int) ((ring + kSwaChunkCells - 1) / kSwaChunkCells) + 1) + kCardSlack;
 }
 
@@ -185,7 +186,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         for (int s = 1; s < S; ++s) cards[(size_t) s].dev = m->stage_dev[(size_t) s];
     }
     tmax = std::max(kMaxT, prefill);   // (a picture's rows in one chunk: one more than --prefill's needs it raised)
-    ring = g.n_swa + kMaxT;
+    ring = ring_cells(g);
     chunks_swa = (int) ((ring + kSwaChunkCells - 1) / kSwaChunkCells) + 1;
     const size_t N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, g.top_k);
     use_mmq = tmax > kMaxT;
