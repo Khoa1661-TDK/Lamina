@@ -1026,8 +1026,7 @@ struct Serve {
                                        }
                                        if (take) checkpoint(here);
                                    }
-                                   serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) r.fresh,
-                                               ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                                   lamina::program::print_progress(done, r.fresh, ms_since(t0));
                                    if (n_active > 0 && done < r.fresh) {
                                        poll_control();
                                        // the slots decoding go on between a read's chunks (the last chunk's

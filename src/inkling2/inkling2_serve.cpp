@@ -512,7 +512,7 @@ struct Serve {
                 cache->checkpoint(here, h, end);
             }
         };
-        auto last_pp = Clock::now();
+        lamina::program::ProgressLines pp(r.fresh, t0);
         // (a checkpoint follows the part's first d tokens at a chunk's end: at a mark no chunk takes, or `every` tokens
         // past the last one where no mark comes within a chunk)
         const std::function<bool(int64_t)> settles = [&](int64_t d) {
@@ -530,11 +530,7 @@ struct Serve {
                 r.done = d;
                 if (cache) take_inside((int64_t) r.reuse + r.done);
                 if (settles(r.done)) checkpoint((int64_t) r.reuse + r.done, false);
-                if (r.done == r.fresh || ms_since(last_pp) > 250) {
-                    serve_print("PP %lld %lld %.0f %.1f\n", (long long) r.done, (long long) r.fresh, ms_since(t0),
-                                (double) r.done / std::max(1e-9, ms_since(t0) / 1000.0));
-                    last_pp = Clock::now();
-                }
+                pp.at(r.done);
                 return !in->stop.load();
             },
             &part_marks, cache ? &take : nullptr, &settles);

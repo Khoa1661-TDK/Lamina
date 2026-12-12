@@ -337,8 +337,7 @@ bool ServeLoop::next_line(std::string& out) {
 void ServeLoop::pp_line(int64_t done) {
     if (pp_total <= 0) return;
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-    serve_print("PP %lld %lld %.0f %.1f\n", (long long) (done - pp_from), (long long) pp_total, ms,
-                ms > 0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
+    lamina::program::print_progress(done - pp_from, pp_total, ms);
 }
 
 void ServeLoop::land_moves() {

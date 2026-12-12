@@ -171,14 +171,10 @@ struct Serve {
             cache->set(r.noted, ids.data() + r.noted, upto - r.noted);
             r.noted = upto;
         };
-        auto last_pp = Clock::now();
+        lamina::program::ProgressLines pp(r.fresh, t0);
         E.img = r.geni ? &r.ir : nullptr;
         const int64_t done = E.feed(ids.data() + r.reuse, r.fresh, [&](int64_t d) {
-            if (d == r.fresh || ms_since(last_pp) > 250) {
-                serve_print("PP %lld %lld %.0f %.1f\n", (long long) d, (long long) r.fresh, ms_since(t0),
-                            (double) d / std::max(1e-9, ms_since(t0) / 1000.0));
-                last_pp = Clock::now();
-            }
+            pp.at(d);
             const int64_t at = (int64_t) r.reuse + d;
             if (cache && d < r.fresh && at % copt.every < E.tmax) {   // a checkpoint at each `every` cells of a read
                 note(at);

@@ -378,6 +378,18 @@ void print_request_line(size_t prompt, size_t reused, double prompt_ms, long lon
                  gen_ms > 0 ? 1000.0 * (double) generated / gen_ms : 0.0, finish, tail.c_str());
 }
 
+void print_progress(int64_t read, int64_t of, double ms) {
+    serve_print("PP %lld %lld %.0f %.1f\n", (long long) read, (long long) of, ms,
+                ms > 0 ? 1000.0 * (double) read / ms : 0.0);
+}
+
+void ProgressLines::at(int64_t read) {
+    const auto now = std::chrono::steady_clock::now();
+    if (read != of_ && std::chrono::duration<double, std::milli>(now - last_).count() <= kEveryMs) return;
+    print_progress(read, of_, std::chrono::duration<double, std::milli>(now - t0_).count());
+    last_ = now;
+}
+
 std::string drafts_tail(long long kept, long long offered) {
     return offered > 0 ? ", drafts " + std::to_string(kept) + " of " + std::to_string(offered) : std::string();
 }

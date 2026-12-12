@@ -257,7 +257,7 @@ struct Serve {
         const auto t0 = Clock::now();
         r.fresh = (int64_t) (ids.size() - r.reuse);
         int64_t done = 0;
-        auto last_pp = Clock::now();
+        lamina::program::ProgressLines pp(r.fresh, t0);
         // the read's checkpoints besides the multiples of snap_every, each at the last multiple of the indexer's pool
         // at or before its place (and `past` cells or more past the start it resumes from): behind the prompt's last
         // picture or video; where it leaves the request before (its pictures compared: their cells' ids are their
@@ -330,11 +330,7 @@ struct Serve {
             ids.data() + r.reuse, r.fresh,
             [&](int64_t d) {
                 done = d;
-                if (done == r.fresh || ms_since(last_pp) > 250) {
-                    serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) r.fresh, ms_since(t0),
-                                (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
-                    last_pp = Clock::now();
-                }
+                pp.at(done);
                 return !in->stop.load();
             },
             cache ? &snaps : nullptr);

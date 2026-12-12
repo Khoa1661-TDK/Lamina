@@ -213,6 +213,19 @@ struct DoneLine {
     long long hits = 0, lookups = 0, read = 0, offloaded = 0;
 };
 void print_done(const DoneLine& d);
+/// A PP line: `read` of `of` prompt tokens read in `ms`, and their rate
+void print_progress(int64_t read, int64_t of, double ms);
+/// A prompt read's PP lines, the milliseconds since `t0`: one each kEveryMs at most, and the read's last
+class ProgressLines {
+public:
+    static constexpr double kEveryMs = 250;
+    ProgressLines(int64_t of, std::chrono::steady_clock::time_point t0) : of_(of), t0_(t0) {}
+    void at(int64_t read);
+
+private:
+    int64_t of_;
+    std::chrono::steady_clock::time_point t0_, last_ = std::chrono::steady_clock::now();
+};
 /// The DONE of a request whose prompt's read ended it (a STOP; `finish`): no answer, `read` of the prompt's tokens read
 inline void print_read_ended(size_t prompt, size_t reused, double prompt_ms, long long read,
                              const char* finish = proto::kFinishCancel) {
