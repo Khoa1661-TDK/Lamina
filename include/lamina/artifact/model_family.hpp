@@ -23,8 +23,8 @@ enum class ModelFamily {
                  ///< layers, iHC, Engram, latent experts (AngelSlim's GGUFs)
     Inkling2,    ///< Thinking Machines Lab's Inkling 2 Mini: looped layers,
                  ///< a distance bias, NVFP4 experts (unsloth's GGUFs)
-    Gemma4,      ///< Google's Gemma 4 12B, 26B-A4B and 31B: window and full attention layers, GELU MLPs, the 26B's
-                 ///< experts beside its MLP (unsloth's GGUFs)
+    Gemma4,      ///< Google's Gemma 4 E2B, E4B, 12B, 26B-A4B and 31B: window and full attention layers, GELU MLPs,
+                 ///< the 26B's experts beside its MLP, E2B's and E4B's per-layer inputs (unsloth's GGUFs)
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {

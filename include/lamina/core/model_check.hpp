@@ -51,7 +51,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g = nullptr, 
 std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o);
 /// Inkling 2's (inkling2, inkling2_loop)
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o = {});
-/// Gemma 4's (gemma4: 12B, 26B-A4B, 31B)
+/// Gemma 4's (gemma4: E2B, E4B, 12B, 26B-A4B, 31B)
 std::string gemma4_file_problem(const GgufModel& m);
 
 /// Why the Qwen3.6 / Qwen3.8-27B path refuses the LoRA adapter whose GGUF is `adapter` for the model `model` (its

@@ -1,8 +1,8 @@
 // src/gemma4/gemma4_kernels.cuh - the Gemma 4 path's own kernels beside the shared ones: the embedding's scale, the
-// norms (each fused with the residual add before it and the norm after it), the attention's preparation (q, k and v
-// normed, RoPE, the cells' store), the decode attention (flash-decoding over 256-cell chunks, the window layers over
-// their ring) and its merge, GEGLU, the router's top-k, a prompt chunk's entries sorted by expert, the experts'
-// combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part of
+// per-layer inputs (E2B, E4B), the norms (each fused with the residual add before it and the norm after it), the
+// attention's preparation (q, k and v normed, RoPE, the cells' store), the decode attention (flash-decoding over
+// 256-cell chunks, the window layers over their ring) and its merge, GEGLU, the router's top-k, a prompt chunk's
+// entries sorted by expert, the experts' combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part of
 // gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
@@ -81,8 +81,8 @@ __global__ void k_post_attn(float* x, const float* o, const float* w_post, const
 }
 
 /// The layer's end: y = rms(a) * w_a, plus rms(b) * w_b where b is given (the experts' beside the MLP's); x = (x +
-/// rms(y) * w_post) * scale; then h = rms(x) * w_next (the next layer's input norm, or the output norm): one block a
-/// row, y written over a
+/// rms(y) * w_post) * scale; then h = rms(x) * w_next (the next layer's input norm, or the output norm; w_next null:
+/// no h, the per-layer input's block still to come): one block a row, y written over a
 __global__ void k_layer_end(float* x, float* a, const float* w_a, const float* b, const float* w_b, const float* w_post,
                             float scale, const float* w_next, float* h, int n, float eps) {
     const size_t off = (size_t) blockIdx.x * n;
@@ -96,6 +96,7 @@ __global__ void k_layer_end(float* x, float* a, const float* w_a, const float* b
     }
     const float ry = row_rms(ar, n, eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) xr[i] = (ar[i] * ry * w_post[i] + xr[i]) * scale;
+    if (w_next == nullptr) return;
     __syncthreads();
     const float r = row_rms(xr, n, eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) h[off + i] = xr[i] * r * w_next[i];
@@ -105,6 +106,33 @@ __global__ void k_layer_end(float* x, float* a, const float* w_a, const float* b
 __global__ void k_geglu(const float* g, const float* u, float* out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = u[i] * gelu_tanh(g[i]);
+}
+
+/// The tokens whose per-layer table rows T rows read: their own, a picture's row token 0's (map[t] >= 0)
+__global__ void k_ple_tokens(const int32_t* tok, const int32_t* map, int32_t* out, int T) {
+    const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (t < T) out[t] = map[t] >= 0 ? 0 : tok[t];
+}
+
+/// A row's per-layer inputs, one block a (row, layer) of P values: in = (rms(proj * proj_scale) * w + in * tab_scale)
+/// * sum_scale, `proj` the embedding's projection [T][L][P] and `in` the table's rows [T][L][P]
+__global__ void k_ple_in(const float* proj, float* in, const float* w, int P, float proj_scale, float tab_scale,
+                         float sum_scale, float eps) {
+    const size_t off = ((size_t) blockIdx.x * gridDim.y + blockIdx.y) * P;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < P; i += blockDim.x) {
+        const float a = proj[off + i] * proj_scale;
+        s += a * a;
+    }
+    const float r = rsqrtf(block_sum(s) / (float) P + eps);
+    for (int i = threadIdx.x; i < P; i += blockDim.x)
+        in[off + i] = (proj[off + i] * proj_scale * r * w[i] + in[off + i] * tab_scale) * sum_scale;
+}
+
+/// g = gelu(g) * the layer's input over T rows of P (`in`: [T][L][P], layer l's)
+__global__ void k_ple_gate(float* g, const float* in, int l, int L, int P, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = gelu_tanh(g[i]) * in[((i / P) * L + l) * P + i % P];
 }
 
 /// The cells of a layer's K / V: a full layer's by position, a window layer's ring by position modulo `ring`

@@ -17,7 +17,9 @@ struct Gemma4Size {
     const char* key;
     const char* served_name;
 };
-constexpr Gemma4Size kGemma4Sizes[] = {{3840, "gemma4-12b", "gemma-4-12b"},
+constexpr Gemma4Size kGemma4Sizes[] = {{1536, "gemma4-e2b", "gemma-4-e2b"},
+                                       {2560, "gemma4-e4b", "gemma-4-e4b"},
+                                       {3840, "gemma4-12b", "gemma-4-12b"},
                                        {2816, "gemma4-26b-a4b", "gemma-4-26b-a4b"},
                                        {5376, "gemma4-31b", "gemma-4-31b"}};
 

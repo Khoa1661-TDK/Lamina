@@ -47,8 +47,8 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
   model's drafter in both, Lamina writes 2.1-3.5x as fast as mainline llama.cpp (149-357 tok/s against 72-102)
   and reads prompts 3.8-5.3x as fast. On a 16 GB card, which the file does not fit, 140-300 tok/s against 22-23. With
   its layers over the RTX 3090 and the RTX 5070 Ti (this PC's config) 199-421 tok/s and prompts at 4,611-5,426.
-- [Gemma 4](#gemma-4) (Google's 12B, 26B-A4B and 31B, unsloth's QAT files, each on one RTX 3090): with the
-  model's MTP drafter in both, Lamina writes 1.09-1.25x as fast as llama.cpp and reads 16-78K-token prompts
+- [Gemma 4](#gemma-4) (Google's E2B, E4B, 12B, 26B-A4B and 31B, unsloth's QAT files, each on one RTX 3090): with the
+  model's MTP drafter in both, Lamina writes 1.09-1.31x as fast as llama.cpp and reads 16-78K-token prompts
   1.03-1.32x as fast as llama.cpp at its fastest micro-batch (edits' 2.6K-token prompts 1.2-2.1x at its default).
 
 ## The PC and the engines
@@ -549,15 +549,33 @@ the edit).
 
 ## Gemma 4
 
-The engine's gemma4 path (`src/gemma4`) on unsloth's QAT files of the 12B, the 26B-A4B (128 experts a layer, 8 used) and
-the 31B (UD-Q4_K_XL: Q4_0 throughout; 6.2 / 13.3 / 16.1 GiB), measured on 2026-12-12, the whole model on one RTX 3090 in
-both engines, K and V in FP16. Lamina with the preset's settings (`lamina serve -m`: the context what the card holds
-above its reserve, the 12B's and the 26B-A4B's 262,144 tokens, the 31B's 55,296; prompts in chunks of 4,096 rows on the
-12B and the 26B-A4B, which leave the VRAM for them beside their whole context, 1,024 on the 31B; the QAT repository's
-MTP drafter `mtp-*-Q4_0.gguf` found beside the model, 3 drafts a step) and without the drafter. Mainline llama.cpp build
+The engine's gemma4 path (`src/gemma4`) on unsloth's QAT files of E2B, E4B (per-layer inputs; their later layers on
+the K and V of earlier ones), the 12B, the 26B-A4B (128 experts a layer, 8 used) and the 31B (UD-Q4_K_XL: Q4_0
+throughout; 2.4 / 3.9 / 6.2 / 13.3 / 16.1 GiB), measured on 2026-12-12, the whole model on one RTX 3090 in both engines
+(E2B's and E4B's per-layer inputs' table in RAM in both), K and V in FP16. Lamina with the preset's settings (`lamina
+serve -m`: the context what the card holds above its reserve, E2B's and E4B's 131,072 tokens, the 12B's and the
+26B-A4B's 262,144, the 31B's 55,296; prompts in chunks of 4,096 rows on every size but the 31B, which leave the VRAM for
+them beside their whole context, 1,024 on the 31B; the QAT repository's MTP drafter `mtp-*.gguf` found beside the
+model, 3 drafts a step) and without the drafter. Mainline llama.cpp build
 11606 (`-ub 512`, its default; a context of 98,304 tokens, the 31B's 65,536; with the drafter `--spec-type draft-mtp`,
 up to 3 drafts; its prompts at larger micro-batches below the tables). The same requests through each server's API,
 greedy, Lamina's conversation cache off. The long prompt is 78,022 tokens, the 31B's 40,197 (its context in Lamina).
+
+| E2B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+|---|---|---|---|---|
+| Generation: code, 30-token prompt (t/s) | 243.2 | 402.9 | 276.6 | 510.7 |
+| Generation: thinking (2,900-3,000 tokens) | 239.0 | 372.4 | 267.2 | 444.4 |
+| Edit: prompt / generation (t/s) | 9,398 / 239.2 | 8,716 / 488.7 | 14,559 / 264.8 | 14,891 / 639.4 |
+| 19.6K-token prompt / generation after it (t/s) | 8,451 / 210.2 | 8,064 / 294.8 | 11,739 / 257.1 | 11,768 / 405.1 |
+| 78K-token prompt / generation after it (t/s) | 5,057 / 177.1 | 4,885 / 244.4 | 6,429 / 195.1 | 6,403 / 312.5 |
+
+| E4B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+|---|---|---|---|---|
+| Generation: code, 30-token prompt (t/s) | 152.1 | 301.0 | 178.3 | 346.4 |
+| Generation: thinking (2,800-3,000 tokens: some end their answer) | 149.3 | 296.0 | 173.8 | 336.0 |
+| Edit: prompt / generation (t/s) | 6,040 / 146.6 | 5,678 / 368.2 | 7,921 / 172.4 | 7,873 / 458.1 |
+| 19.6K-token prompt / generation after it (t/s) | 5,751 / 134.3 | 5,501 / 218.2 | 7,166 / 160.6 | 7,182 / 267.1 |
+| 78K-token prompt / generation after it (t/s) | 3,936 / 105.7 | 3,808 / 171.5 | 4,748 / 118.3 | 4,766 / 203.1 |
 
 | 12B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
 |---|---|---|---|---|
@@ -592,20 +610,26 @@ half of the 12B's prompt time is the full layers' attention. The 31B's chunks st
 the card (2,048 read the 19.6K prompt 5% faster but leave 7,680 tokens less context); with a smaller `--max-context`
 they grow too. llama.cpp reads the long prompts faster at larger micro-batches: at `-ub 2048` the 12B's 19.6K / 78K
 tokens at 2,648 / 1,867 tok/s, the 26B-A4B's at 4,790 / 3,221 (at `-ub 1024` 2,673 / 1,783 and 4,338 / 2,899); the 31B
-at `-ub 1024` 1,041 / 904 (at 2,048 its buffers pass the card's VRAM).
+at `-ub 1024` 1,041 / 904 (at 2,048 its buffers pass the card's VRAM); E2B's at `-ub 1024` 9,016 / 5,232 and at 2,048
+9,097 / 5,175, E4B's 5,997 / 4,024 and 5,943 / 3,940.
 
-VRAM after the runs: Lamina 13,318 / 21,696 / 23,078 MiB (the context allocated whole at the start: 262,144 tokens' K
-and V on the 12B and the 26B-A4B, beside their 4,096-row chunks' buffers; the drafter ~0.25 GiB), llama.cpp 8,906 /
-16,330 / 23,312 (98,304 / 98,304 / 65,536 cells; with its drafter about as much). The pictures' encoder (the
+VRAM after the runs, E2B to the 31B: Lamina 3,434 / 6,122 / 13,318 / 21,696 / 23,078 MiB (the context allocated whole
+at the start: every size's but the 31B's, beside their 4,096-row chunks' buffers; the drafter ~0.25 GiB, E2B's and
+E4B's 0.04; E2B's and E4B's per-layer inputs' table in 1.2 / 1.5 GiB of pinned RAM), llama.cpp 2,306 / 4,574 / 8,906 /
+16,330 / 23,312 (98,304 cells, the 31B's 65,536; with its drafter about as much). The pictures' encoder (the
 repository's `mmproj-F16.gguf`) keeps ~1.1 GiB of its own beside the engine on the card it runs on: on the 31B's card it
 takes ~15,000 tokens of context.
 
 Agreement with llama.cpp: Lamina forced along llama.cpp's own greedy text, the argmax agreeing at 99.5% / 99.25% / 100%
 of the positions on the 12B (the short prompt, thinking, the edit; 200 / 400 / 400), mean KL 2.0e-3 / 1.7e-3 / 5.6e-6;
-the 26B-A4B 97.5% / 98.0% / 100%, 2.4e-3 / 1.5e-3 / 3.2e-4; the 31B 100% on the short prompt and the edit, 9.3e-4 /
-3.2e-7. Every argmax that differs is a near tie in one engine or both. Pictures: the CPU encoder's rows equal mtmd's to
-the bit on the three sizes, the GPU encoder's within 1%; the picture questions 11 of 11 on each
-size, as llama.cpp.
+the 26B-A4B 97.5% / 98.0% / 100%, 2.4e-3 / 1.5e-3 / 3.2e-4; the 31B 100% / 99.75% / 100%, 7.8e-4 / 5.8e-4 / 3.4e-7;
+E2B 100% / 98.5% / 100%, 3.0e-3 / 2.8e-3 / 1.3e-5; E4B 99.0% / 99.0% / 99.25%, 1.6e-3 / 1.8e-3 / 8.1e-4. Every argmax
+that differs is a near tie in one engine or both. On E2B and E4B llama.cpp's CPU backend, forced along its CUDA run's
+text, differs from that run as much (mean KL 2.5e-3 on E2B's short prompt, 1.4e-3 and 1.9e-3 on E4B's short prompt and
+thinking), and Lamina stands closer to the CPU run than llama.cpp's CUDA run does (6.2e-4; 2.6e-4 and 2.8e-4).
+Pictures: the CPU encoder's rows equal mtmd's to the bit on the 12B, the 26B-A4B and the 31B, the GPU encoder's within
+1%; the picture questions 11 of 11 on those three and on E2B, 10 of 11 on E4B, the same answers as llama.cpp's (an
+option's probability within 0.03 of llama.cpp's).
 
 ## Features
 

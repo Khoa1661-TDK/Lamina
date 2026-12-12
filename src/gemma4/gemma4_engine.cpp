@@ -19,8 +19,9 @@ using lamina::core::dzero;
 bool mmq_takes(const Model& m) {
     if (!MMQ::built()) return false;
     auto ok = [](const Mat& w) { return w.d == nullptr || (MMQ::supported(w.type) && MMQ::fits(w.type, w.n_out)); };
+    if (!ok(m.ple_model)) return false;
     for (const Layer& L : m.layers) {
-        for (const Mat* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down})
+        for (const Mat* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down, &L.ple_gate, &L.ple_proj})
             if (!ok(*w)) return false;
         if (L.experts != nullptr && !(MMQ::supported(L.gl.gu_type) && MMQ::supported(L.gl.d_type) &&
                                       MMQ::fits(L.gl.gu_type, 2 * m.g.n_ff_exp) && MMQ::fits(L.gl.d_type, m.g.n_embd)))
@@ -33,7 +34,8 @@ namespace {
 
 constexpr size_t kAllocGrain = 2u << 20;   // cudaMalloc's granularity: a counted buffer's bytes rounded up to it
 
-/// The widest rows the model's layers and the drafter's take
+/// The widest rows the model's layers and the drafter's take (ff: fg's, which holds the per-layer inputs' projection
+/// too)
 struct Widths {
     size_t q = 0, kv = 0, kv_swa = 0, ff = 0, hd = 0, in = 0;
 };
@@ -50,6 +52,7 @@ Widths widths(const Model& m) {
         w.q = std::max(w.q, (size_t) L.n_head * L.hd);
         w.ff = std::max(w.ff, (size_t) L.gate.n_out);
     }
+    w.ff = std::max(w.ff, (size_t) m.ple_model.n_out);
     w.in = std::max({(size_t) m.g.n_embd * 2, w.q, w.ff});   // (the drafter's input: two rows' width)
     return w;
 }
@@ -78,6 +81,10 @@ template <class Take> void Engine::row_buffers(int T, Take& take) {
     for (float** b : {&fg, &fu}) take(*b, t * w.ff);
     take(xq, K::native_q8_1_bytes((int) w.in, 1) * t);   // (a chunk's rows on the MMVQ too)
     take(tok_pos, t + 1);
+    if (m->ple.d != nullptr) {
+        take(ple_in, t * (size_t) m->ple_model.n_out);
+        take(ple_tok, t);
+    }
     if (g.moe()) {
         take(lg_r, t * (size_t) g.n_expert);
         take(erows, ne * N);
@@ -135,9 +142,12 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, u
     // the context's bytes: a full layer's cells and the decode attention's partials over them, a chunk of cells at a
     // time; the window layers' rings
     size_t cell_bytes = 0, ring_bytes = 0;
-    for (const Layer& L : m->layers)
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const Layer& L = m->layers[li];
+        if (!own_cells(li)) continue;
         if (L.full) cell_bytes += 2 * (size_t) L.n_kv * L.hd * sizeof(__half);
         else ring_bytes += 2 * (size_t) L.n_kv * ring * L.hd * sizeof(__half);
+    }
     const size_t part_bytes = (size_t) kMaxT * g.n_head * (w.hd + 2) * sizeof(float),
                  chunk_bytes = kChunkCells * cell_bytes + part_bytes;
     ring_bytes += (size_t) chunks_swa * part_bytes;
@@ -195,11 +205,15 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, u
     pacc = dzero<float>(parts * w.hd);
     pm = dzero<float>(parts);
     pl = dzero<float>(parts);
-    // the cells: a full layer's over the context, a window layer's ring
+    // the cells: a full layer's over the context, a window layer's ring; a shared layer's those of the layer it reads
     cells.resize(m->layers.size());
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const Layer& L = m->layers[li];
         LayerCells& c = cells[li];
+        if (!own_cells(li)) {
+            c = cells[(size_t) L.kv_layer];
+            continue;
+        }
         c.cap = (int) (L.full ? ctx : ring);
         c.ring = L.full ? 0 : (int) ring;
         const size_t n = (size_t) L.n_kv * c.cap * L.hd;
@@ -336,7 +350,8 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
 uint64_t Engine::state_bytes() const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (cells[li].ring) b += 2ull * m->layers[li].n_kv * cells[li].cap * m->layers[li].hd * sizeof(__half);
+        if (cells[li].ring && own_cells(li))
+            b += 2ull * m->layers[li].n_kv * cells[li].cap * m->layers[li].hd * sizeof(__half);
     return b + (uint64_t) m->g.n_embd * 4 + (uint64_t) m->g.n_vocab * 4 + 8;
 }
 
@@ -344,7 +359,7 @@ bool Engine::state_out(uint8_t* host) {
     uint8_t* p = host;
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
-        if (!c.ring) continue;
+        if (!c.ring || !own_cells(li)) continue;
         const size_t n = (size_t) m->layers[li].n_kv * c.cap * m->layers[li].hd * sizeof(__half);
         CK(cudaMemcpyAsync(p, c.k, n, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(p + n, c.v, n, cudaMemcpyDeviceToHost, st));
@@ -366,7 +381,7 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
     const uint8_t* p = host;
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
-        if (!c.ring) continue;
+        if (!c.ring || !own_cells(li)) continue;
         const size_t n = (size_t) m->layers[li].n_kv * c.cap * m->layers[li].hd * sizeof(__half);
         CK(cudaMemcpyAsync(c.k, p, n, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(c.v, p + n, n, cudaMemcpyHostToDevice, st));
@@ -387,7 +402,8 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
 uint64_t Engine::kv_bytes(int64_t n) const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (!cells[li].ring) b += 2ull * m->layers[li].n_kv * (uint64_t) n * m->layers[li].hd * sizeof(__half);
+        if (!cells[li].ring && own_cells(li))
+            b += 2ull * m->layers[li].n_kv * (uint64_t) n * m->layers[li].hd * sizeof(__half);
     return b;
 }
 
@@ -395,7 +411,7 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
     bool ok = true;
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
-        if (c.ring) continue;
+        if (c.ring || !own_cells(li)) continue;
         const Layer& L = m->layers[li];
         const size_t cell = (size_t) L.hd * sizeof(__half), row = (size_t) c.cap * cell, w = (size_t) (hi - lo) * cell,
                      mine = (size_t) (held - lo) * cell;
@@ -413,7 +429,7 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
     for (size_t li = 0; li < m->layers.size(); ++li) {
-        if (cells[li].ring) continue;
+        if (cells[li].ring || !own_cells(li)) continue;
         const Layer& L = m->layers[li];
         const size_t cell = (size_t) L.hd * sizeof(__half), w = (size_t) (hi - lo) * cell, mine = (size_t) held * cell;
         for (int r = 0; r < 2 * L.n_kv; ++r) std::memcpy(out + (size_t) r * w, copy + (size_t) r * mine + lo * cell, w);

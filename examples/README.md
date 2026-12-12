@@ -29,10 +29,11 @@ which takes the model file, the GPU, the draft layer, the projector and the file
   model's drafter, a `dspark-*.gguf` or the checkpoint's `mtp.safetensors` beside the model (`"drafter": "<file>"`
   in `"args"` names another; `"drafts-per-step": 0`: without it). Pictures
   through the repository's `mmproj-F32.gguf` (a picture is up to 4,096 tokens, a token a 40 x 40 px patch).
-- `gemma4-qat.json`: Gemma 4, unsloth's QAT files (Q4_0 throughout; the preset of the 12B, the 26B-A4B and the 31B),
-  on the engine's gemma4 path: the whole model on the main GPU, the context what the VRAM left holds K and V for (in
-  FP16: 16 KiB a token on the 12B, 20 on the 26B-A4B, 80 on the 31B; on a 24 GB card the 12B and the 26B-A4B hold
-  their whole 262,144 tokens, the 31B ~55,000), `"max-context"` in `"args"` to set one. Drafts from the model's
+- `gemma4-qat.json`: Gemma 4, unsloth's QAT files (Q4_0 throughout; the preset of every size), on the engine's gemma4
+  path: the whole model on the main GPU (E2B's and E4B's per-layer inputs' table in RAM), the context what the VRAM
+  left holds K and V for (in FP16: 6 KiB a token on E2B, 16 on E4B and the 12B, 20 on the 26B-A4B, 80 on the 31B; on a
+  24 GB card every size but the 31B holds its whole context, the 31B ~55,000 tokens), `"max-context"` in `"args"` to
+  set one. Drafts from the model's
   drafter, the smallest `mtp-*.gguf` beside the model made for it, 3 a step (`"drafts-per-step": 0`: without it).
   Pictures through the repository's `mmproj-F16.gguf`, 280 tokens a picture as the model's processor sizes them (a
   token a 48 x 48 px patch; `"max_tokens"` in `"vision"` up to the 1,120 the model was trained with: one over 1,024

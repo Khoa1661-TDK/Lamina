@@ -154,24 +154,27 @@ void Engine::mm(const Mat& w, float* out, int T) {
 void Engine::attention(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const LayerCells& c = cells[(size_t) li];
+    const bool own = own_cells((size_t) li);   // (else a shared layer: its queries over the cells it reads)
     quant(h, (int) g.n_embd, T);
     mm(L.wq, qp, T);
-    mm(L.wk, kp, T);
-    if (L.wv.d) mm(L.wv, vp, T);
-    // a prompt chunk's window layer keeps its own K and V apart until its attention is done (its ring holds a
-    // window's rows past the window, fewer than the chunk's); a forward with a picture's rows is one too (its window
-    // layers' rows see later ones)
+    if (own) {
+        mm(L.wk, kp, T);
+        if (L.wv.d) mm(L.wv, vp, T);
+    }
+    // a prompt chunk's window layer keeps its own K and V apart until the last attention over its cells is done (its
+    // ring holds a window's rows past the window, fewer than the chunk's); a forward with a picture's rows is one too
+    // (its window layers' rows may see later ones)
     const bool prompt = T > kMaxT || map_on, apart = prompt && !L.full;
-    g4k::k_qkv<<<dim3((unsigned) (L.n_head + 2 * L.n_kv), (unsigned) T), L.hd, 0, st>>>(
+    g4k::k_qkv<<<dim3((unsigned) (L.n_head + (own ? 2 * L.n_kv : 0)), (unsigned) T), L.hd, 0, st>>>(
         qp, kp, L.wv.d ? vp : nullptr, L.q_norm, L.k_norm, qr, cells_of(c), apart ? sk : nullptr, apart ? sv : nullptr,
         L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.full ? m->rope_ff : nullptr, pos0, g.eps);
     const int window = L.full ? 0 : (int) g.n_swa;
     if (prompt) {
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
-        const int32_t* see = map_on && !L.full ? d_map + tmax : nullptr;
+        const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + tmax : nullptr;
         if (L.hd == 512) fa_launch<512>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
         else fa_launch<256>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
-        if (apart) {   // the chunk's last rows into the ring
+        if (apart && L.last_on_cells) {   // the chunk's last rows into the ring
             const int n = std::min(T, c.ring);
             g4fa::k_ring_put<<<dim3((unsigned) n, (unsigned) L.n_kv), L.hd / 8, 0, st>>>(sk, sv, c.k, c.v, T, n, L.n_kv,
                                                                                          L.hd, c.ring, (int) pos);
@@ -278,8 +281,38 @@ void Engine::ffn(const Layer& L, int li, int T) {
     if (L.router) experts(L, T);
     const bool last = li + 1 == (int) m->layers.size();
     const float* w_next = last ? m->out_norm : m->layers[(size_t) li + 1].attn_norm;
+    float* h_next = last ? hfin : h;
+    const bool ple = L.ple_gate.d != nullptr;   // (its block after the MLP's residual, the layer's scale after it)
     g4k::k_layer_end<<<T, kRowThreads, 0, st>>>(x, mlp, L.post_ffw1, L.router ? moe : nullptr, L.post_ffw2, L.post_ffw,
-                                                L.out_scale, w_next, last ? hfin : h, (int) g.n_embd, g.eps);
+                                                ple ? 1.f : L.out_scale, ple ? nullptr : w_next, h_next, (int) g.n_embd,
+                                                g.eps);
+    if (!ple) return;
+    const int P = (int) g.n_ple;
+    quant(x, (int) g.n_embd, T);
+    mm(L.ple_gate, fg, T);
+    g4k::k_ple_gate<<<grid1((int64_t) T * P), kThreads, 0, st>>>(fg, ple_in, li, (int) g.n_layers, P, (int64_t) T * P);
+    quant(fg, P, T);
+    mm(L.ple_proj, mlp, T);
+    g4k::k_layer_end<<<T, kRowThreads, 0, st>>>(x, mlp, nullptr, nullptr, nullptr, L.ple_norm, L.out_scale, w_next,
+                                                h_next, (int) g.n_embd, g.eps);
+}
+
+void Engine::ple_inputs(int T) {
+    const Geometry& g = m->g;
+    const int P = (int) g.n_ple, NL = (int) g.n_layers;
+    const int32_t* toks = tok;
+    if (map_on) {
+        g4k::k_ple_tokens<<<grid1(T), kThreads, 0, st>>>(tok, d_map, ple_tok, T);
+        toks = ple_tok;
+    }
+    K::iq_embed_rows(m->ple.type, m->ple.d, m->ple_row, g.n_vocab, toks, T, (int64_t) P * NL, ple_in, st);
+    quant(x, (int) g.n_embd, T);
+    mm(m->ple_model, fg, T);
+    // llama.cpp's scales (src/models/gemma4.cpp): the projection's 1 / sqrt(n_embd), the table's sqrt(P), the sum's
+    // 1 / sqrt(2)
+    g4k::k_ple_in<<<dim3((unsigned) T, (unsigned) NL), kThreads, 0, st>>>(
+        fg, ple_in, m->ple_model_norm, P, 1.0f / std::sqrt((float) g.n_embd), std::sqrt((float) P),
+        1.0f / std::sqrt(2.0f), g.eps);
 }
 
 void Engine::layer(int li, int T) {
@@ -304,6 +337,7 @@ void Engine::forward_body(int T, int heads) {
     K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, tok, T, g.n_embd, x, st);
     g4k::k_embed_norm<<<T, kRowThreads, 0, st>>>(x, d_img, map_on ? d_map : nullptr, std::sqrt((float) g.n_embd),
                                                  m->layers[0].attn_norm, h, (int) g.n_embd, g.eps);
+    if (m->ple.d != nullptr) ple_inputs(T);
     for (int li = 0; li < (int) m->layers.size(); ++li) layer(li, T);
     // the last row's normed hidden: the drafter's seed
     CK(cudaMemcpyAsync(hlast, hfin + (size_t) (T - 1) * g.n_embd, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));

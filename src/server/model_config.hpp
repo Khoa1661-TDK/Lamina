@@ -47,6 +47,7 @@ struct ModelFacts {
     /// full layers, and its window layers' K and V over their window (`ring_bytes`) and its query heads' width there
     uint64_t cell_bytes_fp16 = 0;
     uint64_t ring_bytes = 0, full_query_width = 0;
+    uint64_t host_bytes = 0;   ///< Gemma 4 E2B and E4B: their per-layer inputs' table, which the engine keeps in RAM
     int loop_first = -1, loop_last = -1;
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
 };

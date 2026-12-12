@@ -1,6 +1,6 @@
-// include/lamina/gemma4/geometry.hpp - Gemma 4 (GGUF architecture gemma4: Google's Gemma 4 12B, 26B-A4B and 31B) and
-// its drafter (gemma4-assistant: the model's MTP drafter, a file of its own): the geometry read from a file's metadata
-// and the layout tables (every tensor by name and GGUF shape) checked against the file's directory.
+// include/lamina/gemma4/geometry.hpp - Gemma 4 (GGUF architecture gemma4: Google's Gemma 4 E2B, E4B, 12B, 26B-A4B
+// and 31B) and its drafter (gemma4-assistant: the model's MTP drafter, a file of its own): the geometry read from a
+// file's metadata and the layout tables (every tensor by name and GGUF shape) checked against the file's directory.
 //
 // The model as llama.cpp computes it (src/models/gemma4.cpp): `n_layers` layers, each a sliding-window layer (its last
 // `n_swa` positions, the query's own among them) or a full one (every position), by sliding_window_pattern.  A window
@@ -11,11 +11,18 @@
 // routed experts of which 8 run, the router reading the attention's output.  The embedding is scaled by sqrt(n_embd)
 // and is the head too; the logits are soft-capped.
 //
+// E2B and E4B add per-layer inputs (embedding_length_per_layer_input P): a token's row of per_layer_token_embd (P a
+// layer, scaled by sqrt(P)) beside per_layer_model_proj of the scaled embedding (over sqrt(n_embd), RMS-normed a
+// layer's P with per_layer_proj_norm), their sum over sqrt(2).  After a layer's MLP and its residual, x +=
+// rms(proj(gelu(inp_gate x) * the layer's input)) * post_norm, before the layer's output scale.  Their last
+// attention.shared_kv_layers layers have no K/V of their own: a window layer reads the cells of the K/V layers' last
+// window layer (the second last of them), a full layer those of the last (llama.cpp's reuse, src/llama-model.cpp).
+//
 // The drafter (src/models/gemma4-assistant.cpp, unsloth's mtp-*.gguf beside the model) has no K/V of its own: its
-// window layers attend the model's last window layer's cells, its full layer the last full layer's.  Its input is the
-// model's embedding of a token (scaled) beside the model's final normed state (or the drafter's own projected back),
-// through `nextn.pre_projection`; its head is its own embedding (`embedding_length` wide); `nextn.post_projection`
-// gives the state of its next step.  Header-only and GPU-free.
+// window layers attend the cells the model's last window layer reads, its full layer those of the last full layer.
+// Its input is the model's embedding of a token (scaled) beside the model's final normed state (or the drafter's own
+// projected back), through `nextn.pre_projection`; its head is its own embedding (`embedding_length` wide);
+// `nextn.post_projection` gives the state of its next step.  Header-only and GPU-free.
 #pragma once
 
 #include "lamina/artifact/gguf_reader.hpp"
@@ -57,6 +64,8 @@ struct Geometry : Heads {
     int64_t n_ctx = 0;           ///< context_length: the trained context
     std::vector<int64_t> n_ff;   ///< feed_forward_length, a layer each: the dense MLP's width
     float softcap = 0;           ///< final_logit_softcapping, 0: none
+    int64_t n_ple = 0;           ///< embedding_length_per_layer_input: a layer's input width (E2B, E4B; 0: none)
+    int64_t n_kv_layers = 0;   ///< the layers with K/V of their own, the first ones (block_count less shared_kv_layers)
     // the routed experts (26B-A4B; none: n_expert 0)
     int64_t n_expert = 0, top_k = 0, n_ff_exp = 0;
     bool moe() const { return n_expert > 0; }
@@ -70,6 +79,12 @@ struct Geometry : Heads {
             if (full(l)) return l;
         return -1;
     }
+    /// A picture's rows see the whole picture in the window layers (mtmd's non-causal decode); mtmd decodes E2B's and
+    /// E4B's pictures causally, the sizes with per-layer inputs
+    bool pictures_see_ahead() const { return n_ple == 0; }
+    /// The layer whose cells layer l reads: its own, or a shared layer's (a window layer the second last K/V layer, a
+    /// full one the last)
+    int64_t kv_layer(int64_t l) const { return l < n_kv_layers ? l : n_kv_layers - (full(l) ? 1 : 2); }
 };
 
 struct DraftGeometry : Heads {
@@ -126,20 +141,19 @@ inline std::string read_heads(const GgufFile& f, const std::string& p, size_t n,
 }
 }   // namespace detail
 
-/// Fills `g` from the model's metadata; "" or the first problem.  The smaller models' per-layer embeddings and shared
-/// K/V (embedding_length_per_layer_input, attention.shared_kv_layers: Gemma 4 E2B and E4B) are refused.
+/// Fills `g` from the model's metadata; "" or the first problem
 inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     g = Geometry{};
     const MetaValue* a = f.get("general.architecture");
     if (a == nullptr || a->s != kArch) return f.path() + ": not a Gemma 4 model (architecture gemma4)";
     const std::string p = std::string(kArch) + ".";
     MetaNumbers M{f, p, {}};
-    int64_t ple = 0, shared = 0;
+    int64_t shared = 0;
     M.i64("block_count", g.n_layers);
     M.i64("embedding_length", g.n_embd);
     M.i64("context_length", g.n_ctx);
     M.real("final_logit_softcapping", g.softcap, false);
-    M.i64("embedding_length_per_layer_input", ple, false);
+    M.i64("embedding_length_per_layer_input", g.n_ple, false);
     M.i64("attention.shared_kv_layers", shared, false);
     M.i64("expert_count", g.n_expert, false);
     M.i64("expert_used_count", g.top_k, false);
@@ -149,8 +163,9 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (std::string e = detail::read_heads(f, p, (size_t) g.n_layers, g); !e.empty()) return e;
     if (std::string e = detail::per_layer(f, p + "feed_forward_length", (size_t) g.n_layers, g.n_ff); !e.empty())
         return e;
-    if (ple > 0) return f.path() + ": per-layer embeddings (Gemma 4 E2B and E4B), which this engine does not run";
-    if (shared > 0) return f.path() + ": layers that share K/V (Gemma 4 E2B and E4B), which this engine does not run";
+    if (g.n_ple < 0 || g.n_ple % 32 || shared < 0 || shared > g.n_layers - 2)
+        return f.path() + ": embedding_length_per_layer_input or attention.shared_kv_layers out of range";
+    g.n_kv_layers = g.n_layers - shared;
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens"); v && v->type == MetaType::ARRAY)
         g.n_vocab = (int64_t) v->count;
     for (const int64_t ff : g.n_ff)
@@ -160,6 +175,13 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (g.n_embd <= 0 || g.n_embd % 256 || g.n_vocab <= 0 || g.n_ctx <= 0 || g.softcap < 0)
         return f.path() + ": a geometry key is zero or out of range";
     if (g.last_full() < 0 || g.last_swa() < 0) return f.path() + ": no full layer, or no window layer";
+    if (shared > 0) {   // the K/V layers end with a window layer and a full one, whose heads the shared layers take
+        const int64_t w = g.n_kv_layers - 2, fl = g.n_kv_layers - 1;
+        if (g.full(w) || !g.full(fl)) return f.path() + ": the K/V layers do not end with a window and a full layer";
+        for (int64_t l = g.n_kv_layers; l < g.n_layers; ++l)
+            if (g.kv_heads(l) != g.kv_heads(g.kv_layer(l)))
+                return f.path() + ": a shared layer's K/V heads are not those of the layer it reads";
+    }
     return {};
 }
 
@@ -192,10 +214,10 @@ inline std::string draft_fits(const DraftGeometry& d, const Geometry& g) {
         return "the drafter reads a width of " + std::to_string(d.n_target) + ", the model's is " +
                std::to_string(g.n_embd) + ": another model's drafter";
     if (d.n_vocab != g.n_vocab) return "the drafter's vocabulary is not the model's";
-    if (d.n_head != g.n_head || d.dim_full != g.dim_full || d.dim_swa != g.dim_swa || d.n_swa != g.n_swa)
+    if (d.dim_full != g.dim_full || d.dim_swa != g.dim_swa || d.n_swa != g.n_swa)
         return "the drafter's heads are not the model's: another model's drafter";
     for (int64_t l = 0; l < d.n_layers; ++l) {
-        const int64_t src = d.full(l) ? g.last_full() : g.last_swa();
+        const int64_t src = g.kv_layer(d.full(l) ? g.last_full() : g.last_swa());
         if (d.kv_heads(l) != g.kv_heads(src))
             return "the drafter's layer " + std::to_string(l) + " reads " + std::to_string(d.kv_heads(l)) +
                    " K/V heads, the model's layer " + std::to_string(src) + " has " + std::to_string(g.kv_heads(src));
@@ -205,18 +227,20 @@ inline std::string draft_fits(const DraftGeometry& d, const Geometry& g) {
 
 using lamina::TensorWant;
 
-/// Every tensor of layer l: GGUF names, GGUF shapes.  A layer's attn_v may be missing (v is then k's projection).
+/// Every tensor of layer l: GGUF names, GGUF shapes.  A layer's attn_v may be missing (v is then k's projection); a
+/// shared layer's K/V projections are not read.
 inline std::vector<TensorWant> layer_tensors(const Geometry& g, int64_t l) {
     const int64_t N = g.n_embd, Q = g.q_width(l), KV = g.kv_width(l), HD = g.head_dim(l), F = g.n_ff[(size_t) l];
     const std::string b = "blk." + std::to_string(l) + ".";
+    const bool shared = g.kv_layer(l) != l;
     std::vector<TensorWant> t = {
         {b + "attn_norm.weight", {N}},
         {b + "attn_q.weight", {N, Q}},
-        {b + "attn_k.weight", {N, KV}},
+        {b + "attn_k.weight", {N, KV}, shared},
         {b + "attn_v.weight", {N, KV}, true},
         {b + "attn_output.weight", {Q, N}},
         {b + "attn_q_norm.weight", {HD}},
-        {b + "attn_k_norm.weight", {HD}},
+        {b + "attn_k_norm.weight", {HD}, shared},
         {b + "post_attention_norm.weight", {N}},
         {b + "layer_output_scale.weight", {1}, true},
         {b + "ffn_norm.weight", {N}},
@@ -236,13 +260,25 @@ inline std::vector<TensorWant> layer_tensors(const Geometry& g, int64_t l) {
         t.push_back({b + "ffn_down_exps.weight", {FE, N, E}});
         t.push_back({b + "ffn_down_exps.scale", {E}, true});
     }
+    if (g.n_ple > 0) {
+        t.push_back({b + "inp_gate.weight", {N, g.n_ple}});
+        t.push_back({b + "proj.weight", {g.n_ple, N}});
+        t.push_back({b + "post_norm.weight", {N}});
+    }
     return t;
 }
 
 inline std::vector<TensorWant> global_tensors(const Geometry& g) {
-    return {{"token_embd.weight", {g.n_embd, g.n_vocab}},
-            {"output_norm.weight", {g.n_embd}},
-            {"rope_freqs.weight", {g.dim_full / 2}}};
+    std::vector<TensorWant> t = {{"token_embd.weight", {g.n_embd, g.n_vocab}},
+                                 {"output_norm.weight", {g.n_embd}},
+                                 {"rope_freqs.weight", {g.dim_full / 2}}};
+    if (g.n_ple > 0) {
+        const int64_t PL = g.n_ple * g.n_layers;
+        t.push_back({"per_layer_token_embd.weight", {PL, g.n_vocab}});
+        t.push_back({"per_layer_model_proj.weight", {g.n_embd, PL}});
+        t.push_back({"per_layer_proj_norm.weight", {g.n_ple}});
+    }
+    return t;
 }
 
 /// Every table entry present with its shape, inside its file, of a type with a known block size, and no tensor the

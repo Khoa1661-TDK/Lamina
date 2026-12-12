@@ -9,7 +9,9 @@ Supported models:
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (unsloth)
 - [Hy4-flash](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (AngelSlim)
 - [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (unsloth)
-- Gemma 4 [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF),
+- Gemma 4 [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF),
+  [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF),
+  [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF),
   [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and
   [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth's QAT files)
 
@@ -30,6 +32,7 @@ Support for other quants may be added upon request.
   | Qwen3.8-27B, [unsloth's UD-Q6_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | ~2 GB |
   | Inkling 2 Mini, [unsloth's UD-IQ4_XS](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | ~1 GB (the model in ~16 GB of VRAM); ~14 GB on a smaller card |
   | Gemma 4 12B, 26B-A4B and 31B, unsloth's QAT UD-Q4_K_XL ([12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF), [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF), [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF)) | ~0.3 GB (the model in VRAM); the prompt cache's checkpoints, ~4 GB after a 20K-token prompt on the 31B |
+  | Gemma 4 E2B and E4B, unsloth's QAT UD-Q4_K_XL ([E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF), [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF)) | ~1.7 / 2.0 GB (their per-layer inputs' table pinned; the rest in VRAM) |
 
 - **An SSD**.
 - **A 64-bit x86 CPU with AVX2**. 64-bit Arm support is built but not tested with a GPU. The CPU computes the experts no GPU holds, so its cores and the RAM's bandwidth set much of the speed.

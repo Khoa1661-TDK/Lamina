@@ -1,9 +1,10 @@
 // src/gemma4/gemma4_model.hpp - Gemma 4's model as the engine path holds it (Model): every weight on the main GPU in
 // its GGUF blocks (the matrices for the native MMVQ and llama.cpp's MMQ, the norms as floats, the 26B-A4B's routed
-// experts as native blobs [gate | up | down]), and the drafter's (gemma4-assistant) beside them.  gemma4_load.cpp reads
-// them from the files.
+// experts as native blobs [gate | up | down]), E2B's and E4B's per-layer inputs' table in pinned RAM the GPU reads
+// (a row a token), and the drafter's (gemma4-assistant) beside them.  gemma4_load.cpp reads them from the files.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/gemma4/geometry.hpp"
@@ -26,6 +27,10 @@ constexpr int kMaxT = K::kMmvqMaxCols;   // rows a decode or verify forward take
 struct Layer {
     bool full = false;   // a full attention layer (else a window layer)
     int hd = 0, n_head = 0, n_kv = 0, n_rot = 0;
+    // the model's: the layer whose cells it reads (itself, or a shared layer's K/V layer; no K/V projections then),
+    // and whether no later layer reads them (a prompt chunk's rows go into a window layer's ring after it)
+    int kv_layer = 0;
+    bool last_on_cells = true;
     float theta_scale = 0;   // RoPE: base^(-2 / n_rot)
     float out_scale = 1.f;   // layer_output_scale (1 where the file has none)
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr,
@@ -39,6 +44,9 @@ struct Layer {
     K::NativeExpertLayout gl;
     uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
     size_t stride = 0;
+    // the per-layer input (E2B, E4B): x += rms(ple_proj(gelu(ple_gate x) * the layer's input)) * ple_norm
+    Mat ple_gate, ple_proj;
+    const float* ple_norm = nullptr;
 };
 
 /// The drafter (gemma4-assistant: the model's MTP drafter): its layers attend the model's cells
@@ -62,6 +70,13 @@ struct Model {
     size_t embd_row = 0;   // a row's bytes
     const float* out_norm = nullptr;
     const float* rope_ff = nullptr;   // the full layers' frequency divisors [dim_full / 2]
+    // the per-layer inputs (E2B, E4B; ple.d null: none): per_layer_token_embd [n_vocab][n_ple n_layers] (ple_row bytes
+    // a row; in ple_host, pinned RAM mapped for the GPU, or in VRAM where the host does not pin it),
+    // per_layer_model_proj [n_embd -> n_ple n_layers] and its norm [n_ple]
+    Mat ple, ple_model;
+    lamina::core::Mapped<uint8_t> ple_host;
+    size_t ple_row = 0;
+    const float* ple_model_norm = nullptr;
     Drafter drafter;
     std::vector<int32_t> end_ids;   // the tokens an answer ends with (eos, <turn|>, the file's end ids)
     int32_t image_pad = -1;         // <|image|>: a picture's cells in a prompt (the server writes one a row)

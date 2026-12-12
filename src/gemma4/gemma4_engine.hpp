@@ -1,12 +1,13 @@
-// src/gemma4/gemma4_engine.hpp - the engine path of Gemma 4 (GGUF architecture gemma4: 12B, 26B-A4B, 31B), a driver
+// src/gemma4/gemma4_engine.hpp - the engine path of Gemma 4 (GGUF architecture gemma4: E2B to 31B), a driver
 // of its own built from the engine's kernels and src/gemma4/gemma4_kernels.cuh:
 //
 //   * the model as lamina/gemma4/geometry.hpp reads it (llama.cpp's src/models/gemma4.cpp is the reference); every
 //     weight on the main GPU in its GGUF blocks: the products on the native MMVQ (a decode or verify window: q8_1
 //     activations) and on llama.cpp's MMQ (a prompt chunk); the 26B-A4B's experts as native blobs, grouped per expert
-//     in a window, sorted by expert for MMQ in a prompt chunk;
+//     in a window, sorted by expert for MMQ in a prompt chunk; E2B's and E4B's per-layer inputs' table in pinned RAM;
 //   * T rows at consecutive positions through every layer: q, k, v normed and rotated, the full layers' cells by
-//     position over the context, the window layers' in rings of the window and a window's rows; the attention
+//     position over the context, the window layers' in rings of the window and a window's rows (E2B's and E4B's later
+//     layers q alone, over the cells of the last layer of their kind that keeps its own); the attention
 //     flash-decoding in a window, flash attention on the tensor cores in a prompt chunk (gemma4_fa.cuh); the GELU MLP
 //     (and the experts beside it); the head the embedding, soft-capped;
 //   * the drafter (gemma4-assistant, --drafter): its layers' queries over the model's last window and full layers'
@@ -78,6 +79,10 @@ struct Engine {
     void *xq = nullptr, *escr = nullptr;   // q8_1 activations (the widest input), the experts' scratch
     void* xil = nullptr;                   // a window's q8_1 columns interleaved (native_quantize_q8_1_il)
     int32_t *tok_pos = nullptr, *tok = nullptr, *pos0 = nullptr, *pick = nullptr, *ids = nullptr;   // pos0, then tok
+    // the per-layer inputs (E2B, E4B): the rows' [T][n_layers][n_ple], and the tokens whose table rows they read (a
+    // picture's rows: token 0's, as llama.cpp reads them)
+    float* ple_in = nullptr;
+    int32_t* ple_tok = nullptr;
     int32_t* hpin = nullptr;   // pinned staging: [0] the position, [1..] the tokens
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
@@ -137,6 +142,8 @@ struct Engine {
     /// allocation (gemma4_engine.cpp)
     template <class Take> void row_buffers(int T, Take& take);
     void reset();   // a fresh sequence
+    /// Layer li has cells of its own (not a shared layer's, which reads an earlier layer's)
+    bool own_cells(size_t li) const { return m->layers[li].kv_layer == (int) li; }
 
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);
@@ -165,6 +172,8 @@ struct Engine {
     void layer(int li, int T);
     void attention(const Layer& L, int li, int T);
     void ffn(const Layer& L, int li, int T);
+    /// The per-layer inputs of the forward's T rows (ple_in) from x, the scaled embedding: E2B's and E4B's
+    void ple_inputs(int T);
     void experts(const Layer& L, int T);
     /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels
     void experts_rows(const Layer& L, int r0, int T);

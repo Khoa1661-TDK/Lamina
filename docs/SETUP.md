@@ -573,21 +573,24 @@ projector's F32 matrices are FP16 on the card).
 
 ## Gemma 4
 
-The engine runs Google's Gemma 4 (GGUF architecture `gemma4`), its 12B, 26B-A4B and 31B, on a path of its own
-(`src/gemma4`): the engine switches to it from the model file's header. unsloth's QAT files run (UD-Q4_K_XL, Q4_0
-throughout: 6.2, 13.3 and 16.1 GiB); the kernels take the other quantizations' formats too, untested. The whole model
-runs on one GPU, the config's first card (a later card is left out, said). Five layers of six attend their last 1,024
-tokens and the sixth every token, so K and V are kept whole for the sixth alone: 16 KiB a token on the 12B, 20 on the
-26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the model, up to
-the trained 262,144 tokens (`--max-context N` sets fewer): on a 24 GB card the 12B and the 26B-A4B hold all of it,
-the 31B ~55,000; `lamina check` says how much fits.
+The engine runs Google's Gemma 4 (GGUF architecture `gemma4`), its E2B, E4B, 12B, 26B-A4B and 31B, on a path of its
+own (`src/gemma4`): the engine switches to it from the model file's header. unsloth's QAT files run (UD-Q4_K_XL, Q4_0
+throughout: 2.4, 3.9, 6.2, 13.3 and 16.1 GiB), and their UD-Q4_K_XL of the 12B, the 26B-A4B and the 31B (K-quants);
+the kernels take the other quantizations' formats too, untested. The whole model runs on one GPU, the config's first
+card (a later card is left out, said); E2B's and E4B's per-layer inputs' table (1.2 and 1.5 GiB) stays in pinned RAM,
+a row a token read across the bus, as fast as from VRAM. Five layers of six attend their last 1,024 tokens and the
+sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;
+E2B's and E4B's later layers read the K and V of the last layers before them: 6 KiB a token on E2B, 16 on E4B and the
+12B, 20 on the 26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the
+model, up to the trained 262,144 tokens (E2B's and E4B's 131,072; `--max-context N` sets fewer): on a 24 GB card every
+size but the 31B holds all of it, the 31B ~55,000; `lamina check` says how much fits.
 
 A prompt is read in chunks of 1,024 rows that grow to 4,096 where the card holds the whole context beside their
 buffers (the 12B and the 26B-A4B on a 24 GB card: a 78K-token prompt 9% and 27% faster; `--prefill N` fixes N), the
 matrix products on llama.cpp's MMQ (the int8 tensor cores), the attention on the FP16 tensor cores; the generation's attention reads the full layers' cells on the tensor
 cores too, split over chunks of cells (flash-decoding). Drafts come from the model's MTP drafter, unsloth's
-`mtp-*.gguf` beside the model (the smallest made for the model's width: Q4_0, ~0.25 GiB; `--drafter FILE` names
-another): it drafts from the model's own states, up to 3 tokens a step (`--drafts-per-step N`, 0-7; 3 was the
+`mtp-*.gguf` beside the model (the smallest made for the model's width: Q4_0, ~0.25 GiB, E2B's and E4B's 0.06;
+`--drafter FILE` names another): it drafts from the model's own states, up to 3 tokens a step (`--drafts-per-step N`, 0-7; 3 was the
 fastest on each size), and a step's last token and drafts go through the model in one window, which keeps the drafts
 the model itself picks. The prompt cache keeps conversations as on the other paths, with a checkpoint (the window
 layers' last cells) at each 8,192 cells of a read ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)).
@@ -600,8 +603,9 @@ temperature 1.0 over the 64 likeliest tokens, top-p 0.95 (the model card).
 Pictures: the repository's `mmproj-F16.gguf` beside the model (or its BF16 or F32 file; `-m` takes the smallest).
 The model's processor sizes a picture: 70 to 280 tokens of 48 x 48 px (the section's `max_tokens`: up to the 1,120 it
 was trained with; a picture's rows go in one prompt chunk, so more than the chunk's rows need `--prefill` as large),
-the picture resized to fit. Its rows see each other in the window layers, as llama.cpp runs them; the encoder's rows
-equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The engine
+the picture resized to fit. Its rows see each other in the window layers (E2B's and E4B's: causal), as llama.cpp runs
+them; E2B's and E4B's encoders clamp their products' inputs and outputs to the file's limits, as mtmd does. The
+encoder's rows equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The engine
 lends the encoder no VRAM: the encoder keeps its own (~1.1 GiB), which on the main GPU leaves the 31B ~15,000 tokens
 less context (`--vision-cuda-device` puts it on another card). Videos are not read.
 

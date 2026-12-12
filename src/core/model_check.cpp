@@ -517,16 +517,34 @@ std::string gemma4_file_problem(const GgufModel& m) {
                " values, which the embedding and the head do not read";
     f32("output_norm.weight");
     f32("rope_freqs.weight");
+    if (g.n_ple > 0) {   // the per-layer inputs' table (its rows gathered as the embedding's) and their projection
+        if (const TensorInfo* t = fp.find("per_layer_token_embd.weight");
+            t && !K::iq_embed_supported((int) t->type, g.n_ple * g.n_layers))
+            return std::string("per_layer_token_embd.weight is ") + t->type_name() +
+                   ", whose rows the engine does not read";
+        mat("per_layer_model_proj.weight");
+        f32("per_layer_proj_norm.weight");
+    }
     for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
         const std::string at = "blk." + std::to_string(l), p = at + ".";
-        for (const char* n : {"attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
-                              "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
+        const bool own_kv = g.kv_layer(l) == l;
+        for (const char* n : {"attn_norm.weight", "attn_q_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
+                              "post_ffw_norm.weight"})
             f32(p + n);
-        for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_output.weight", "ffn_gate.weight",
-                              "ffn_up.weight", "ffn_down.weight"})
+        for (const char* n :
+             {"attn_q.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
             mat(p + n);
-        if (m.find(p + "attn_v.weight") != nullptr) mat(p + "attn_v.weight");
+        if (own_kv) {
+            f32(p + "attn_k_norm.weight");
+            mat(p + "attn_k.weight");
+            if (m.find(p + "attn_v.weight") != nullptr) mat(p + "attn_v.weight");
+        }
         if (m.find(p + "layer_output_scale.weight") != nullptr) f32(p + "layer_output_scale.weight");
+        if (g.n_ple > 0) {
+            mat(p + "inp_gate.weight");
+            mat(p + "proj.weight");
+            f32(p + "post_norm.weight");
+        }
         if (!g.moe() || !fp.ok()) continue;
         for (const char* n : {"ffn_gate_inp.weight", "ffn_gate_inp.scale", "pre_ffw_norm_2.weight",
                               "post_ffw_norm_1.weight", "post_ffw_norm_2.weight"})

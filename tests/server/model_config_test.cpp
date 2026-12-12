@@ -193,13 +193,15 @@ int main() {
     CHECK(lamina::family_key("qwen4exp", 2560) == "qwen4exp" && lamina::family_key("qwen4exp", 0) == "qwen4exp");
     CHECK(lamina::family_key("qwen35moe", 2048) == "qwen35moe" && lamina::family_key("llama", 2048) == "llama");
     // Gemma 4's sizes by their width, each its own name, one preset, the files' sampling and drafter
-    CHECK(lamina::family_key("gemma4", 3840) == "gemma4-12b" &&
+    CHECK(lamina::family_key("gemma4", 1536) == "gemma4-e2b" && lamina::family_key("gemma4", 2560) == "gemma4-e4b" &&
+          lamina::family_key("gemma4", 3840) == "gemma4-12b" &&
           lamina::family_key("gemma4", 2816) == "gemma4-26b-a4b" &&
           lamina::family_key("gemma4", 5376) == "gemma4-31b" && lamina::family_key("gemma4", 1024) == "gemma4");
     CHECK(lamina::default_model_name(json::object(), "gemma4-26b-a4b") == "gemma-4-26b-a4b" &&
           lamina::default_model_name(json::object(), "gemma4-31b") == "gemma-4-31b" &&
+          lamina::default_model_name(json::object(), "gemma4-e2b") == "gemma-4-e2b" &&
           lamina::default_model_name(json::object(), "gemma4") == "gemma-4");
-    for (const char* key : {"gemma4-12b", "gemma4-26b-a4b", "gemma4-31b", "gemma4"}) {
+    for (const char* key : {"gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b-a4b", "gemma4-31b", "gemma4"}) {
         CHECK(lamina::preset_name(key, "unsloth") == "gemma4-qat");
         CHECK(lamina::model_card_sampling(key, false).dump() == R"({"temperature":1.0,"top_p":0.95,"top_k":64})");
         CHECK(lamina::family_facts(key).drafts == lamina::DraftSource::kAssistant);

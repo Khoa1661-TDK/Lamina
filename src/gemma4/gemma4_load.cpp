@@ -1,5 +1,6 @@
 // src/gemma4/gemma4_load.cpp - Gemma 4's model and drafter read from their files (gemma4_model.hpp): every matrix on
-// the main GPU in its GGUF blocks, the norms as floats, the 26B-A4B's experts as native blobs.
+// the main GPU in its GGUF blocks, the norms as floats, the 26B-A4B's experts as native blobs; E2B's and E4B's
+// per-layer inputs' table in pinned RAM.
 #include "gemma4_model.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <vector>
 
 namespace lamina::gemma4 {
 
@@ -114,6 +116,26 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err
         "Gemma 4's experts", err);
 }
 
+/// E2B's and E4B's per-layer inputs' table in pinned RAM the GPU maps: a forward reads a row a token (5-6 KiB) across
+/// the bus, and the 1.3-1.6 GiB stay off the card, as llama.cpp keeps them; false where the host does not pin that
+/// much (WSL2's budget), the table then the card's
+bool ple_table(Loader& L, Model& m) {
+    const lamina::TensorInfo* t = nullptr;
+    const uint8_t* src = L.host("per_layer_token_embd.weight", &t);
+    const size_t bytes = lamina::tensor_payload_bytes(*t);
+    if (!m.ple_host.alloc(bytes, cudaHostAllocMapped | cudaHostAllocPortable)) {
+        std::fprintf(stderr, "lamina: %.2f GiB of pinned RAM refused: the per-layer inputs' table in VRAM\n",
+                     (double) bytes / (double) lamina::kGiB);
+        return false;
+    }
+    std::memcpy(m.ple_host.h, src, bytes);
+    m.ple.d = m.ple_host.d;
+    m.ple.type = (int) t->type;
+    m.ple.n_in = (int) t->shape[0];
+    m.ple.n_out = (int) t->shape[1];
+    return true;
+}
+
 /// The tokens an answer ends with: the file's end ids, <eos>, <turn|>, and <|tool_response> (a turn that calls a tool
 /// ends there, the tool's answer coming in its place)
 std::vector<int32_t> end_ids(const lamina::GgufFile& f) {
@@ -140,15 +162,33 @@ bool load(const std::string& path, Model& m, std::string& err) {
     m.embd_row = K::iq_row_bytes(m.embd.type, g.n_embd);
     m.out_norm = L.vec("output_norm.weight");
     m.rope_ff = L.vec("rope_freqs.weight");
+    if (g.n_ple > 0 && !ple_table(L, m)) m.ple = L.mat("per_layer_token_embd.weight");
+    if (g.n_ple > 0) {
+        m.ple_row = K::iq_row_bytes(m.ple.type, g.n_ple * g.n_layers);
+        m.ple_model = L.mat("per_layer_model_proj.weight");
+        m.ple_model_norm = L.vec("per_layer_proj_norm.weight");
+    }
     m.layers.resize((size_t) g.n_layers);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         Layer& y = m.layers[(size_t) l];
         const std::string p = "blk." + std::to_string(l) + ".";
         attention(L, g, l, y);
-        y.k_norm = L.vec(p + "attn_k_norm.weight");
-        y.wk = L.mat(p + "attn_k.weight");
-        if (L.has(p + "attn_v.weight")) y.wv = L.mat(p + "attn_v.weight");
+        y.kv_layer = (int) g.kv_layer(l);
+        if (y.kv_layer == l) {
+            y.k_norm = L.vec(p + "attn_k_norm.weight");
+            y.wk = L.mat(p + "attn_k.weight");
+            if (L.has(p + "attn_v.weight")) y.wv = L.mat(p + "attn_v.weight");
+        }
+        if (g.n_ple > 0) {
+            y.ple_gate = L.mat(p + "inp_gate.weight");
+            y.ple_proj = L.mat(p + "proj.weight");
+            y.ple_norm = L.vec(p + "post_norm.weight");
+        }
     }
+    std::vector<int> last_reader((size_t) g.n_layers);
+    for (int l = 0; l < (int) g.n_layers; ++l) last_reader[(size_t) m.layers[(size_t) l].kv_layer] = l;
+    for (int l = 0; l < (int) g.n_layers; ++l)
+        m.layers[(size_t) l].last_on_cells = last_reader[(size_t) m.layers[(size_t) l].kv_layer] == l;
     if (!L.send(err)) return false;
     L.drop_ahead();
     for (int64_t l = 0; g.moe() && l < g.n_layers; ++l) {   // a layer's experts in host memory at a time
@@ -163,6 +203,9 @@ bool load(const std::string& path, Model& m, std::string& err) {
     m.image_pad = (int32_t) gm.meta().token_id("<|image|>");
     m.gib = (double) L.bytes / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU in %.1f s\n", path.c_str(), m.gib, ms_since(t0) / 1000.0);
+    if (m.ple_host.h != nullptr)
+        std::fprintf(stderr, "lamina: the per-layer inputs' table in pinned RAM, %.2f GiB\n",
+                     (double) m.ple.n_out * (double) m.ple_row / (double) lamina::kGiB);
     return true;
 }
 
@@ -190,7 +233,7 @@ bool load_drafter(const std::string& path, Model& m, std::string& err) {
     d.layers.resize((size_t) d.g.n_layers);
     for (int64_t l = 0; l < d.g.n_layers; ++l) {
         attention(L, d.g, l, d.layers[(size_t) l]);
-        d.src.push_back((int) (d.g.full(l) ? m.g.last_full() : m.g.last_swa()));
+        d.src.push_back((int) m.g.kv_layer(d.g.full(l) ? m.g.last_full() : m.g.last_swa()));
     }
     if (!L.send(err)) return false;
     d.on = true;

@@ -195,12 +195,13 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         }
         if (gemma4::Geometry g; s == m.path && model_family_from_arch(m.arch) == ModelFamily::Gemma4 &&
                                 gemma4::read_geometry(f, g).empty()) {
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            for (int64_t l = 0; l < g.n_kv_layers; ++l) {   // (E2B's and E4B's later layers read these layers' cells)
                 const uint64_t pair = 2 * (uint64_t) g.kv_width(l) * sizeof(uint16_t);
                 if (g.full(l)) m.cell_bytes_fp16 += pair;
                 else m.ring_bytes += pair * (uint64_t) g.n_swa;
             }
             m.full_query_width = (uint64_t) g.q_width(g.last_full());
+            if (const TensorInfo* t = f.find("per_layer_token_embd.weight")) m.host_bytes = tensor_payload_bytes(*t);
         }
         if (s == m.path && model_family_from_arch(m.arch) == ModelFamily::Inkling2) {
             inkling2::Geometry g;
@@ -999,10 +1000,12 @@ void ModelReport::gemma4() {
         if (name != "auto" && find_gpu(name, gpus) == main->index) reserve = bytes;
     if (const auto mib = ea.value("--vram-reserve-mib")) reserve = (double) std::atoll(mib->c_str()) * kMiB;
     const double cell = (double) m.cell_bytes_fp16 + (double) m.full_query_width * 4 * kGemma4PartsPerCell;
-    const double free_room = (double) main->memory_mib * kMiB - reserve - kGemma4BesideGiB * kGiB - (double) m.bytes -
+    const double on_card = (double) (m.bytes - m.host_bytes);
+    const double free_room = (double) main->memory_mib * kMiB - reserve - kGemma4BesideGiB * kGiB - on_card -
                              draft_bytes - (double) m.ring_bytes;
     const double fits = cell > 0 ? std::max(0.0, std::floor(free_room / cell)) : 0.0;
-    say("  VRAM: " + no(*main) + " holds the model (" + gib((double) m.bytes) + ")" +
+    if (m.host_bytes > 0) say("  RAM: the per-layer inputs' table, " + gib((double) m.host_bytes) + ", pinned");
+    say("  VRAM: " + no(*main) + " holds the model (" + gib(on_card) + ")" +
         (draft_file.empty() ? "" : ", its drafter") + " and K and V for about " + kt(std::min(fits, whole)) +
         " tokens (" + std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
     if (fits < 1.0)
