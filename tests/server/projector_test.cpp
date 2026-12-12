@@ -1,7 +1,8 @@
 // The image encoder's reading of a projector's header (lamina/vision/projector.hpp, Projector::open): gemma4v's
 // clipped linears (each limit a scalar beside its matrix, as Gemma 4 E2B's and E4B's towers have them; the audio
-// tower's left alone), the limits another type's tower may not have, and gemma4v's standardization, both tensors or
-// neither.  The projectors are small GGUF files written here.  (CPU only.)
+// tower's left alone), the limits another type's tower may not have, gemma4v's standardization, both tensors or
+// neither, and gemma4uv's header without heads (it has no blocks).  The projectors are small GGUF files written here.
+// (CPU only.)
 #include "check.hpp"
 
 #include "lamina/vision/projector.hpp"
@@ -127,6 +128,18 @@ File gemma4v(const char* type = "gemma4v") {
     return f;
 }
 
+/// a gemma4uv projector (no blocks) whose header names `heads` heads: Google's files 0, unsloth's 1
+File gemma4uv(uint32_t heads) {
+    File f = gemma4v("gemma4uv");
+    f.u32s = {{"clip.vision.embedding_length", (uint32_t) kWidth},
+              {"clip.vision.attention.head_count", heads},
+              {"clip.vision.block_count", 0},
+              {"clip.vision.projection_dim", 16},
+              {"clip.vision.patch_size", 16}};
+    f.tensors = {matrix("mm.input_projection.weight")};
+    return f;
+}
+
 /// Projector::open's refusal of the file ("" when it reads it); `p`: the projector, open where it was read
 std::string refusal(const fs::path& path, Projector& p) {
     lamina::vision::EncoderParams params;
@@ -183,6 +196,16 @@ int main() {
         File f = gemma4v("gemma4uv");
         f.tensors.push_back(scalar("v.blk.0.attn_q.input_min", -2.0f));
         CHECK(says(refusal(f, dir / "uv.gguf"), "clipped linears"));
+    }
+    {   // gemma4uv: no heads (Google's header) or one (unsloth's), read; a tower with blocks and no heads refused
+        Projector p, q;
+        gemma4uv(0).write(dir / "uv0.gguf");
+        CHECK(refusal(dir / "uv0.gguf", p).empty() && p.d_head() == 0);
+        gemma4uv(1).write(dir / "uv1.gguf");
+        CHECK(refusal(dir / "uv1.gguf", q).empty());
+        File f = gemma4v();
+        f.u32s[1].second = 0;
+        CHECK(says(refusal(f, dir / "headless.gguf"), "sizes are not ones"));
     }
     {   // the standardization: both tensors read, one alone refused
         File f = gemma4v();

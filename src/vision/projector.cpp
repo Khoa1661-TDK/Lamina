@@ -115,9 +115,10 @@ void Projector::open(const EncoderParams& p) {
     // (Inkling 2's and Gemma 4's blocks are GELU by the type: their files have no such key)
     if (kind != ProjectorKind::inkling2v && !gemma4() && !k.boolean("clip.use_gelu"))
         throw std::runtime_error("its feed-forward activation is not GELU");
-    // (Gemma 4's encoder-free projector has no blocks)
-    if (n_embd <= 0 || n_head <= 0 || n_layer < (kind == ProjectorKind::gemma4uv ? 0 : 1) || patch_size <= 0 ||
-        n_embd % n_head != 0 || n_head_kv != n_head)
+    // (Gemma 4's encoder-free projector has no blocks, so no heads: Google's file names none, unsloth's one)
+    const bool blocks = kind != ProjectorKind::gemma4uv;
+    if (n_embd <= 0 || patch_size <= 0 ||
+        (blocks && (n_layer < 1 || n_head <= 0 || n_embd % n_head != 0 || n_head_kv != n_head)))
         throw std::runtime_error("its tower's sizes are not ones this encoder reads");
     if (gemma4()) {
         // mtmd's for both types: the blocks' output averaged over 3x3 patches (gemma4v), or patches of 3x3 times

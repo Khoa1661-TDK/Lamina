@@ -44,7 +44,7 @@ struct ProjectorParams {
     bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
 
     /// a head's values
-    int d_head() const { return n_embd_head > 0 ? n_embd_head : n_embd / n_head; }
+    int d_head() const { return n_embd_head > 0 ? n_embd_head : n_head > 0 ? n_embd / n_head : 0; }   // (0: no heads)
 };
 
 /// A picture's planes as projector `p` takes them (its size rule, filter and padding: image.hpp) and their size tw x
