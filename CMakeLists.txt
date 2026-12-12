@@ -921,7 +921,7 @@ if(LAMINA_ENABLE_CUDA)
     set(_lamina_mmq_inst ${_lamina_tq_dir}/template-instances)
   endif()
   add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
-  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q5_0 q5_1 q8_0)
+  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q4_0 q5_0 q5_1 q8_0)
     target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
   endforeach()
   # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,
@@ -971,7 +971,7 @@ if(LAMINA_ENABLE_CUDA)
   unset(_lamina_tab_region)
   if(_lamina_tab_hash STREQUAL "1d00d9d32b336a6dc4b965db2a9f28c9547c6c83b106b63966c01fd1d0c68cfc")   # ggml 4b326040
     set(_lamina_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
-    set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q5_0 q5_1 q8_0)
+    set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q4_0 q5_0 q5_1 q8_0)
     if(LAMINA_TQ_OVERLAY_OK)
       list(APPEND _lamina_tab_types tqp5 tqp6 tqp7)
     endif()
@@ -1139,6 +1139,20 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(lamina-inkling2 PRIVATE lamina_inkling2 CUDA::cudart_static)
   target_link_libraries(lamina_program PUBLIC lamina_inkling2)
   target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_INKLING2=1)
+
+  # Gemma 4 (GGUF architecture gemma4): its own engine path, a library `lamina-engine` switches to for such a model,
+  # and lamina-gemma4 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
+  add_library(lamina_gemma4 STATIC src/gemma4/gemma4_engine.cu src/gemma4/gemma4_engine.cpp
+              src/gemma4/gemma4_serve.cpp src/gemma4/gemma4_load.cpp)
+  target_include_directories(lamina_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(lamina_gemma4 PRIVATE lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq
+                        lamina_spec CUDA::cudart_static)
+  target_compile_options(lamina_gemma4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+  add_executable(lamina-gemma4 src/gemma4/gemma4_main.cpp)
+  target_link_libraries(lamina-gemma4 PRIVATE lamina_gemma4 CUDA::cudart_static)
+  target_link_libraries(lamina_program PUBLIC lamina_gemma4)
+  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_GEMMA4=1)
 endif()
 
 if(LAMINA_BUILD_TESTS)

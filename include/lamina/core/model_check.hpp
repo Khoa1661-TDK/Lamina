@@ -35,8 +35,8 @@ struct FileCheckOptions {
 FileCheckOptions file_check_options(const std::vector<std::string>& args);
 
 /// Why the engine refuses the model `path` names (any of its shards), from its files' headers alone: "" where it reads
-/// it.  The path the file's architecture picks (Qwen3.8-Flash-Next, Qwen3.6 / Qwen3.8-27B, Hy4-flash, Inkling 2) is
-/// the one asked, and an architecture none of them runs is said so.
+/// it.  The path the file's architecture picks (Qwen3.8-Flash-Next, Qwen3.6 / Qwen3.8-27B, Hy4-flash, Inkling 2,
+/// Gemma 4) is the one asked, and an architecture none of them runs is said so.
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o = {});
 
 /// Each path's own part (its load calls it first): Qwen3.8-Flash-Next's from its shards (the PLE table's file too),
@@ -51,6 +51,8 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g = nullptr, 
 std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o);
 /// Inkling 2's (inkling2, inkling2_loop)
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o = {});
+/// Gemma 4's (gemma4: 12B, 26B-A4B, 31B)
+std::string gemma4_file_problem(const GgufModel& m);
 
 /// Why the Qwen3.6 / Qwen3.8-27B path refuses the LoRA adapter whose GGUF is `adapter` for the model `model` (its
 /// load calls this first, its words): the adapter's own rules (general.type adapter, adapter.type lora, no aLoRA,

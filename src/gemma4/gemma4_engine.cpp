@@ -1,0 +1,263 @@
+// src/gemma4/gemma4_engine.cpp - the Gemma 4 engine's host methods (gemma4_engine.hpp): its buffers and cells, the
+// prompt's read, the picks, the drafter's chain and the speculative window, the state the conversation cache keeps.
+#include "gemma4_engine.hpp"
+
+#include "lamina/kernels/verify_kernels.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace lamina::gemma4 {
+
+using lamina::core::dalloc;
+using lamina::core::dzero;
+
+void Engine::init(Model& model, int64_t max_ctx) {
+    m = &model;
+    const Geometry& g = m->g;
+    st = lamina::core::stream_new();
+    ctx = std::max<int64_t>(kChunkCells, (max_ctx + kChunkCells - 1) / kChunkCells * kChunkCells);
+    ring = g.n_swa + kMaxT;
+    chunks_full = (int) (ctx / kChunkCells);
+    chunks_swa = (int) ((ring + kChunkCells - 1) / kChunkCells) + 1;
+    const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
+    size_t q_w = 0, kv_w = 0, ff = 0, hd_most = 0;
+    for (const Layer& L : m->layers) {
+        q_w = std::max(q_w, (size_t) L.n_head * L.hd);
+        kv_w = std::max(kv_w, (size_t) L.n_kv * L.hd);
+        ff = std::max(ff, (size_t) L.gate.n_out);
+        hd_most = std::max(hd_most, (size_t) L.hd);
+    }
+    const Drafter& D = m->drafter;
+    for (const Layer& L : D.layers) {
+        q_w = std::max(q_w, (size_t) L.n_head * L.hd);
+        ff = std::max(ff, (size_t) L.gate.n_out);
+    }
+    const size_t Kp = (size_t) std::max<int64_t>(1, g.top_k);
+    for (float** b : {&x, &h, &h2, &ri, &o, &mlp, &moe, &hfin}) *b = dzero<float>(T * N);
+    qp = dzero<float>(T * q_w);
+    qr = dzero<float>(T * q_w);
+    att = dzero<float>(T * q_w);
+    kp = dzero<float>(T * kv_w);
+    vp = dzero<float>(T * kv_w);
+    fg = dzero<float>(T * ff);
+    fu = dzero<float>(T * ff);
+    hlast = dzero<float>(N);
+    logits = dzero<float>((size_t) kMaxT * g.n_vocab);
+    const int max_in = (int) std::max({N * 2, q_w, ff});
+    CK(lamina::core::dmalloc(&xq, K::native_q8_1_bytes(max_in, (int) T)));
+    tok_pos = dzero<int32_t>(T + 1);
+    pos0 = tok_pos;
+    tok = tok_pos + 1;
+    pick = dzero<int32_t>(kMaxT);
+    CK(lamina::core::hmalloc(&hpin, (T + 1) * 4, cudaHostAllocDefault));
+    argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
+    if (g.moe()) {
+        erows = dzero<float>(T * Kp * N);
+        ewts = dzero<float>(T * Kp);
+        ids = dzero<int32_t>(T * Kp);
+        grp_ptr = dzero<unsigned long long>(T * Kp + 1);
+        grp_start = dzero<int32_t>(T * Kp + 1);
+        n_groups = dzero<int32_t>(1);
+        ent_dst = dzero<int32_t>(T * Kp);
+        ent_tok = dzero<int32_t>(T * Kp);
+        CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), g.n_ff_exp)));
+    }
+    // the decode attention's partials: a window's rows' heads over the most chunks
+    const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);
+    pacc = dzero<float>(parts * hd_most);
+    pm = dzero<float>(parts);
+    pl = dzero<float>(parts);
+    // the cells: a full layer's over the context, a window layer's ring
+    cells.resize(m->layers.size());
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const Layer& L = m->layers[li];
+        LayerCells& c = cells[li];
+        c.cap = (int) (L.full ? ctx : ring);
+        c.ring = L.full ? 0 : (int) ring;
+        const size_t n = (size_t) L.n_kv * c.cap * L.hd;
+        c.k = dzero<__half>(n);
+        c.v = dzero<__half>(n);
+    }
+    if (D.on) {
+        const size_t DN = (size_t) D.g.n_embd;
+        d_x = dzero<float>(DN);
+        d_hn = dzero<float>(DN);
+        d_h = dzero<float>(N);
+        d_in = dzero<float>(2 * N);
+        d_emb = dzero<float>(N);
+        d_logits = dzero<float>((size_t) D.g.n_vocab);
+        d_pick = dzero<int32_t>(1);
+        d_pos = dzero<int32_t>(2);
+        CK(lamina::core::hmalloc(&h_dpos, 4 * sizeof(int32_t), cudaHostAllocDefault));
+    }
+    CK(cudaDeviceSynchronize());
+    std::fprintf(stderr, "lamina: %lld cells of context (the window layers' rings: %lld)\n", (long long) ctx,
+                 (long long) ring);
+}
+
+void Engine::reset() {
+    pos = 0;
+    seq.clear();
+}
+
+int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
+    int64_t done = 0;
+    while (done < n) {
+        const int T = (int) std::min<int64_t>(tmax, n - done);
+        put_tokens(toks + done, T);
+        forward(T, done + T == n ? 1 : 0);
+        seq.insert(seq.end(), toks + done, toks + done + T);
+        advance(T);
+        done += T;
+        if (on_chunk && !on_chunk(done)) break;
+    }
+    return done;
+}
+
+void Engine::host_logits(int r, std::vector<float>& out) {
+    const int64_t V = m->g.n_vocab;
+    out.resize((size_t) V);
+    CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * V, (size_t) V * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+}
+
+void Engine::host_picks(int n, int32_t* out) {
+    CK(cudaMemcpyAsync(out, pick, (size_t) n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+}
+
+int32_t Engine::pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist) {
+    int32_t t = -1;
+    const int64_t V = m->g.n_vocab;
+    sampler.pick(sp, logits + (size_t) r * V, 1, (int) V, pos, hist.data(), (int64_t) hist.size(), nullptr, st, &t);
+    return t;
+}
+
+std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
+    std::vector<int32_t> out;
+    if (!m->drafter.on || n <= 0 || pos <= 0) return out;
+    CK(cudaStreamSynchronize(st));   // (h_dpos' last copy read)
+    h_dpos[0] = (int32_t) pos;
+    h_dpos[1] = (int32_t) pos - 1;
+    h_dpos[2] = tok_x;
+    CK(cudaMemcpyAsync(d_pos, h_dpos, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(d_pick, h_dpos + 2, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(d_h, hn, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
+    for (int i = 0; i < n; ++i) {
+        if (use_graphs) {
+            if (!gdraft) gdraft = lamina::core::graph_capture(st, [&] { draft_step(); });
+            CK(cudaGraphLaunch(gdraft, st));
+        } else {
+            draft_step();
+        }
+        int32_t t = -1;
+        CK(cudaMemcpyAsync(&h_dpos[3], d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        t = h_dpos[3];
+        if (t < 0) break;
+        out.push_back(t);
+    }
+    return out;
+}
+
+void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
+    seq.insert(seq.end(), win.begin(), win.begin() + n);
+    advance(n);
+    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (n - 1) * m->g.n_embd, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToDevice,
+                       st));
+}
+
+// ---- the state the conversation cache keeps: each window layer's ring (K then V), then hlast, then the logits of a
+// prompt's end and whether they are there
+uint64_t Engine::state_bytes() const {
+    uint64_t b = 0;
+    for (size_t li = 0; li < m->layers.size(); ++li)
+        if (cells[li].ring) b += 2ull * m->layers[li].n_kv * cells[li].cap * m->layers[li].hd * sizeof(__half);
+    return b + (uint64_t) m->g.n_embd * 4 + (uint64_t) m->g.n_vocab * 4 + 8;
+}
+
+bool Engine::state_out(uint8_t* host) {
+    uint8_t* p = host;
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const LayerCells& c = cells[li];
+        if (!c.ring) continue;
+        const size_t n = (size_t) m->layers[li].n_kv * c.cap * m->layers[li].hd * sizeof(__half);
+        CK(cudaMemcpyAsync(p, c.k, n, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(p + n, c.v, n, cudaMemcpyDeviceToHost, st));
+        p += 2 * n;
+    }
+    CK(cudaMemcpyAsync(p, hlast, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToHost, st));
+    p += (size_t) m->g.n_embd * 4;
+    int64_t flag = 0;
+    if (end_logits != nullptr) {
+        std::memcpy(p, end_logits->data(), end_logits->size() * 4);
+        flag = 1;
+    }
+    CK(cudaStreamSynchronize(st));
+    std::memcpy(p + (size_t) m->g.n_vocab * 4, &flag, 8);
+    return true;
+}
+
+bool Engine::state_in(int64_t p_at, const uint8_t* host) {
+    const uint8_t* p = host;
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const LayerCells& c = cells[li];
+        if (!c.ring) continue;
+        const size_t n = (size_t) m->layers[li].n_kv * c.cap * m->layers[li].hd * sizeof(__half);
+        CK(cudaMemcpyAsync(c.k, p, n, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(c.v, p + n, n, cudaMemcpyHostToDevice, st));
+        p += 2 * n;
+    }
+    CK(cudaMemcpyAsync(hlast, p, (size_t) m->g.n_embd * 4, cudaMemcpyHostToDevice, st));
+    p += (size_t) m->g.n_embd * 4;
+    int64_t flag = 0;
+    std::memcpy(&flag, p + (size_t) m->g.n_vocab * 4, 8);
+    logits_held = flag != 0;
+    if (logits_held) held_logits.assign((const float*) p, (const float*) p + m->g.n_vocab);
+    CK(cudaStreamSynchronize(st));
+    pos = p_at;
+    return true;
+}
+
+// ---- the full layers' cells: a copy of cells [lo, held) holds each full layer's K then V, a KV head's cells each
+uint64_t Engine::kv_bytes(int64_t n) const {
+    uint64_t b = 0;
+    for (size_t li = 0; li < m->layers.size(); ++li)
+        if (!cells[li].ring) b += 2ull * m->layers[li].n_kv * (uint64_t) n * m->layers[li].hd * sizeof(__half);
+    return b;
+}
+
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+    bool ok = true;
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const LayerCells& c = cells[li];
+        if (c.ring) continue;
+        const Layer& L = m->layers[li];
+        const size_t cell = (size_t) L.hd * sizeof(__half), row = (size_t) c.cap * cell, w = (size_t) (hi - lo) * cell,
+                     mine = (size_t) (held - lo) * cell;
+        for (__half* d : {c.k, c.v}) {
+            uint8_t* const at = reinterpret_cast<uint8_t*>(d) + (size_t) lo * cell;
+            if (w > 0)
+                ok = ok && lamina::core::soft(
+                               to_host ? cudaMemcpy2DAsync(host, mine, at, row, w, L.n_kv, cudaMemcpyDeviceToHost, st)
+                                       : cudaMemcpy2DAsync(at, row, host, mine, w, L.n_kv, cudaMemcpyHostToDevice, st));
+            host += (size_t) L.n_kv * mine;
+        }
+    }
+    return lamina::core::soft(cudaStreamSynchronize(st)) && ok;
+}
+
+void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        if (cells[li].ring) continue;
+        const Layer& L = m->layers[li];
+        const size_t cell = (size_t) L.hd * sizeof(__half), w = (size_t) (hi - lo) * cell, mine = (size_t) held * cell;
+        for (int r = 0; r < 2 * L.n_kv; ++r) std::memcpy(out + (size_t) r * w, copy + (size_t) r * mine + lo * cell, w);
+        out += (size_t) 2 * L.n_kv * w;
+        copy += (size_t) 2 * L.n_kv * mine;
+    }
+}
+
+}   // namespace lamina::gemma4

@@ -73,7 +73,7 @@ struct NativeExpertLayout {
     const float* d_signs = nullptr;   // their sign vector, n_ff floats on this device, or null
     float swiglu_limit = 0.f;         // SwiGLU's clamp: silu(min(g, L)) * clamp(u, -L, L) (Hy4-flash); 0: none
     int act = 0;                      // 0: SwiGLU; 1: beta tanh(g / beta)
-                                      // sigmoid(g) * lbeta tanh(u / lbeta) (Inkling 2)
+                                      // sigmoid(g) * lbeta tanh(u / lbeta) (Inkling 2); 2: gelu(g) * u (Gemma 4)
     float act_beta = 0.f, act_lbeta = 0.f;
     size_t scale_off = 0;   // > 0: two floats there in the blob, the scales of its gate/up and down rows'
                             // products (NVFP4's per-expert scales); the q8_1 kernels alone read them

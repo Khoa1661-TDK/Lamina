@@ -6,6 +6,7 @@
 //   _rn    the same exponential, the division correctly rounded (what `/` is in a file without the flag)
 //   _expf  CUDA's expf (within 2 ulp) and the division correctly rounded, the qwen35 path's: for files without the
 //          flag (under it, expf is __expf)
+// And ggml's tanh GELU (GEGLU is gelu(gate) * up).
 #pragma once
 
 #include "lamina/kernels/fast_math.cuh"
@@ -35,6 +36,12 @@ __device__ __forceinline__ float gated(const float x, const float g) {
 }
 
 __device__ __forceinline__ float silu_expf(const float x) { return __fdiv_rn(x, 1.0f + expf(-x)); }
+
+/// GELU's tanh form as ggml-cuda writes it (ggml_cuda_op_gelu_single)
+__device__ __forceinline__ float gelu_tanh(const float x) {
+    constexpr float kCoefA = 0.044715f, kSqrt2OverPi = 0.79788456080286535587989211986876f;
+    return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * x * (1.0f + kCoefA * x * x)));
+}
 __device__ __forceinline__ float sigmoid_expf(const float x) { return __frcp_rn(1.0f + expf(-x)); }
 
 }   // namespace lamina::kernels

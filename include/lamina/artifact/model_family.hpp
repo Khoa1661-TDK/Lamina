@@ -23,6 +23,8 @@ enum class ModelFamily {
                  ///< layers, iHC, Engram, latent experts (AngelSlim's GGUFs)
     Inkling2,    ///< Thinking Machines Lab's Inkling 2 Mini: looped layers,
                  ///< a distance bias, NVFP4 experts (unsloth's GGUFs)
+    Gemma4,      ///< Google's Gemma 4 12B, 26B-A4B and 31B: window and full attention layers, GELU MLPs, the 26B's
+                 ///< experts beside its MLP (unsloth's GGUFs)
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
@@ -32,6 +34,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "hy_v4_flash") return ModelFamily::HyV4Flash;
     // two layouts of the same tensors: unsloth's files and mainline llama.cpp's (lamina/inkling2/geometry.hpp)
     if (arch == "inkling2" || arch == "inkling2_loop") return ModelFamily::Inkling2;
+    if (arch == "gemma4") return ModelFamily::Gemma4;
     return ModelFamily::Unknown;
 }
 
@@ -43,6 +46,7 @@ inline const char* model_family_title(ModelFamily f) {
         case ModelFamily::Qwen35: return "Qwen3.8-27B";
         case ModelFamily::HyV4Flash: return "Hy4-flash";
         case ModelFamily::Inkling2: return "Inkling 2 Mini";
+        case ModelFamily::Gemma4: return "Gemma 4";
         default: return "an unknown model";
     }
 }

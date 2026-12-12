@@ -17,6 +17,7 @@
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
+#include "lamina/gemma4/geometry.hpp"
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/inkling2/geometry.hpp"
@@ -501,6 +502,46 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     return {};
 }
 
+std::string gemma4_file_problem(const GgufModel& m) {
+    gemma4::Geometry g;
+    if (std::string e = gemma4::read_geometry(m.meta(), g); !e.empty()) return e;
+    if (std::string e = gemma4::check_layout(m, g); !e.empty()) return e;
+    // each tensor as load() reads it (gemma4_load.cpp): floats, the native MMVQ's matrices, the embedding's rows (the
+    // head's too), the experts' blobs
+    FirstProblem fp(m);
+    auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, mmvq_problem); };
+    if (const TensorInfo* t = fp.find("token_embd.weight");
+        t && (!K::iq_embed_supported((int) t->type, g.n_embd) || !K::native_mmvq_supported((int) t->type)))
+        return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
+               " values, which the embedding and the head do not read";
+    f32("output_norm.weight");
+    f32("rope_freqs.weight");
+    for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
+        const std::string at = "blk." + std::to_string(l), p = at + ".";
+        for (const char* n : {"attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+                              "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
+            f32(p + n);
+        for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_output.weight", "ffn_gate.weight",
+                              "ffn_up.weight", "ffn_down.weight"})
+            mat(p + n);
+        if (m.find(p + "attn_v.weight") != nullptr) mat(p + "attn_v.weight");
+        if (m.find(p + "layer_output_scale.weight") != nullptr) f32(p + "layer_output_scale.weight");
+        if (!g.moe() || !fp.ok()) continue;
+        for (const char* n : {"ffn_gate_inp.weight", "ffn_gate_inp.scale", "pre_ffw_norm_2.weight",
+                              "post_ffw_norm_1.weight", "post_ffw_norm_2.weight"})
+            f32(p + n);
+        if (m.find(p + "ffn_down_exps.scale") != nullptr) f32(p + "ffn_down_exps.scale");
+        const TensorInfo* tg = fp.find(p + "ffn_gate_up_exps.weight");
+        const TensorInfo* td = fp.find(p + "ffn_down_exps.weight");
+        if (!tg || !td) break;
+        if (!K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp))
+            return at + ": experts of " + tg->type_name() + " gate/up and " + td->type_name() +
+                   " down rows, which the expert kernels do not read at this geometry";
+    }
+    return fp.ok() ? std::string() : fp.problem();
+}
+
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     inkling2::Geometry g;
     if (std::string e = inkling2::read_geometry(m.meta(), g); !e.empty()) return e;
@@ -700,6 +741,7 @@ std::string model_file_problem(const std::string& path, const FileCheckOptions& 
             case ModelFamily::Qwen35: return qwen35_file_problem(GgufModel(shards));
             case ModelFamily::HyV4Flash: return hy4_file_problem(GgufModel(shards), o);
             case ModelFamily::Inkling2: return inkling2_file_problem(GgufModel(shards), o);
+            case ModelFamily::Gemma4: return gemma4_file_problem(GgufModel(shards));
             default: return flash_file_problem(shards, o);
         }
     } catch (const std::exception& e) {

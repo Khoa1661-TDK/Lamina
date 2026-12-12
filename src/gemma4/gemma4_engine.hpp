@@ -1,0 +1,199 @@
+// src/gemma4/gemma4_engine.hpp - the engine path of Gemma 4 (GGUF architecture gemma4: 12B, 26B-A4B, 31B), a driver
+// of its own built from the engine's kernels and src/gemma4/gemma4_kernels.cuh:
+//
+//   * the model as lamina/gemma4/geometry.hpp reads it (llama.cpp's src/models/gemma4.cpp is the reference); every
+//     weight on the main GPU in its GGUF blocks: the products on the native MMVQ (a decode or verify window: q8_1
+//     activations) and on llama.cpp's MMQ (a prompt chunk); the 26B-A4B's experts as native blobs, grouped per expert;
+//   * T rows at consecutive positions through every layer: q, k, v normed and rotated, the full layers' cells by
+//     position over the context, the window layers' in rings of the window and a window's rows; the GELU MLP (and the
+//     experts beside it); the head the embedding, soft-capped;
+//   * the drafter (gemma4-assistant, --drafter): its layers' queries over the model's last window and full layers'
+//     cells, a draft at a time at the next position, verified in a window of the model's;
+//   * generate mode: --tokens IDS [--n N] [--force IDS] [--dump-full-logits F] (parity runs against llama.cpp).
+// The engine's methods: gemma4_engine.cu holds those that launch kernels (it alone includes the kernel header),
+// gemma4_engine.cpp the host's; the model and its loading: gemma4_model.hpp, gemma4_load.cpp; the protocol and the
+// command line: gemma4_serve.cpp.
+#pragma once
+
+#include "gemma4_model.hpp"
+
+#include "lamina/core/cuda_host.hpp"
+#include "lamina/core/run_owned.hpp"
+#include "lamina/gemma4/engine.hpp"
+#include "lamina/kernels/sampler.hpp"
+#include "lamina/prefill/moe_mmq.hpp"
+#include "lamina/program/head_sampler.hpp"
+#include "lamina/program/sampling.hpp"
+#include "lamina/program/serve_io.hpp"
+#include "lamina/spec/suffix_drafter.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace lamina::gemma4 {
+
+namespace MMQ = lamina::prefill::mmq;
+namespace proto = lamina::program::proto;
+using Clock = std::chrono::steady_clock;
+using lamina::core::ms_since;
+#define CK(x) LAMINA_CK(x)
+
+/// A layer's K / V cells on the device (gemma4_kernels.cuh's Cells): a full layer's by position, a window layer's ring
+struct LayerCells {
+    __half* k = nullptr;
+    __half* v = nullptr;
+    int cap = 0;    // cells a KV head
+    int ring = 0;   // > 0: a ring of that many cells (a window layer)
+};
+
+constexpr int kChunkCells = 256;   // the decode attention's cells a chunk (gemma4_kernels.cuh's kChunk)
+
+struct Engine {
+    Model* m = nullptr;
+    cudaStream_t st = nullptr;
+    int64_t ctx = 0;            // the full layers' cells
+    int64_t ring = 0;           // a window layer's ring: the window and a window's rows
+    int tmax = kMaxT;           // rows a forward takes (a prompt chunk's)
+    int64_t pos = 0;            // cells holding a processed token
+    std::vector<int32_t> seq;   // the tokens in the state, in order
+    bool use_graphs = true;
+
+    // ---- buffers ([tmax] rows)
+    float *x = nullptr, *h = nullptr, *h2 = nullptr, *ri = nullptr, *qp = nullptr, *kp = nullptr, *vp = nullptr,
+          *qr = nullptr, *att = nullptr, *o = nullptr, *fg = nullptr, *fu = nullptr, *mlp = nullptr, *moe = nullptr,
+          *erows = nullptr, *ewts = nullptr, *hfin = nullptr, *logits = nullptr;
+    void *xq = nullptr, *escr = nullptr;   // q8_1 activations (the widest input), the experts' scratch
+    int32_t *tok_pos = nullptr, *tok = nullptr, *pos0 = nullptr, *pick = nullptr, *ids = nullptr;   // pos0, then tok
+    int32_t* hpin = nullptr;   // pinned staging: [0] the position, [1..] the tokens
+    unsigned long long* grp_ptr = nullptr;
+    int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
+    void* argmax_scratch = nullptr;
+    std::vector<LayerCells> cells;
+    // the decode attention's partials: [rows][heads][chunks] of the widest head
+    float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
+    int chunks_full = 0, chunks_swa = 0;   // a full layer's chunks over the context, a window layer's
+    // pictures (--vision): a forward's rows that take a picture's rows in place of the embedding's
+    bool vision = false;
+    float* d_img = nullptr;     // the request's picture rows [n][n_embd]
+    size_t img_cap = 0;         // floats
+    int32_t* d_map = nullptr;   // [tmax] a forward's row -> picture row (-1: text)
+    int32_t* h_map = nullptr;   // pinned
+    bool map_on = false;
+    const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
+
+    // ---- the drafter (Model::drafter)
+    float *d_x = nullptr, *d_h = nullptr, *d_in = nullptr, *d_emb = nullptr, *d_hn = nullptr, *d_hnext = nullptr,
+          *d_logits = nullptr;
+    int32_t* d_pick = nullptr;
+    int32_t* d_pos = nullptr;    // [0] the drafts' position (the next), [1] the cell before it (the last they see)
+    int32_t* h_dpos = nullptr;   // pinned
+    int drafts = 0;              // drafts a window (0: none)
+
+    // ---- sampling
+    lamina::program::HeadSampler sampler{kMaxT};
+    lamina::program::BiasRow logit_bias;
+
+    // ---- graphs: [T] a forward of T rows' (decode and verify windows), the drafter's step
+    cudaGraphExec_t gx[kMaxT + 1] = {};
+    cudaGraphExec_t gdraft = nullptr;
+
+    void init(Model& model, int64_t max_ctx);
+    void reset();   // a fresh sequence
+
+    /// The rows' tokens and position on the device (pinned staging)
+    void put_tokens(const int32_t* toks, int T);
+    /// T <= kMaxT rows (put_tokens' tokens) at the position `pos` through every layer; the last `heads` rows' logits
+    /// (soft-capped) in `logits` and their greedy picks in `pick`.  The position does not move (advance()).
+    void forward(int T, int heads);
+    /// The forward's kernels (a graph's body)
+    void forward_body(int T, int heads);
+    void advance(int T) { pos += T; }
+    /// The tokens at the position, in forwards of up to tmax rows; the last row's logits stay.  on_chunk(done) after
+    /// each forward, false: the read ends there (the tokens read are returned).
+    int64_t feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk = nullptr);
+    /// Logits row r (host)
+    void host_logits(int r, std::vector<float>& out);
+    /// The greedy picks of the last forward's head rows (host)
+    void host_picks(int n, int32_t* out);
+    /// The next token by a request's chain from logits row r
+    int32_t pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist);
+
+    // ---- the forward's parts
+    void layer(int li, int T);
+    void attention(const Layer& L, int li, int T);
+    void ffn(const Layer& L, int li, int T);
+    void experts(const Layer& L, int T);
+    /// y [T][n_out] = W x, x's q8_1 image in xq (quant)
+    void quant(const float* in, int n, int T);
+    void mm(const Mat& w, float* out, int T);
+    void head(const float* hn, int rows, float* lg, int32_t* pk);
+
+    // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's
+    // normed hidden `hn` of the row before it; up to n, the greedy picks
+    std::vector<int32_t> draft(int32_t tok, const float* hn, int n);
+    void draft_step();   // one step: d_x's token embedding and d_h -> d_pick, d_hnext
+    /// One drafted window after x, the token at `pos` (decided, not processed): up to n drafts, the window [x, drafts]
+    /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
+    /// the text before x, and the window's tokens before it) while it matches draft k, each kept one passed to `keep`
+    /// (false: stop there).  The state then ends after x and the kept drafts; `next` is the token after them (the
+    /// first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
+    struct Window {
+        std::vector<int32_t> drafts;
+        int kept = 0;
+        int32_t next = -1;
+    };
+    template <class Keep>
+    Window drafted(int32_t x_tok, int n, const lamina::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail,
+                   Keep keep) {
+        Window w;
+        const int64_t P = pos;
+        w.drafts = draft(x_tok, hlast, n);
+        std::vector<int32_t> win{x_tok};
+        win.insert(win.end(), w.drafts.begin(), w.drafts.end());
+        const int T = (int) win.size();
+        put_tokens(win.data(), T);
+        forward(T, T);
+        int32_t picks[kMaxT];
+        sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
+        bool stopped = false;
+        for (int k = 0; k < T; ++k) {
+            const int32_t t = picks[k];
+            if (k == T - 1 || t != w.drafts[(size_t) k]) {
+                w.next = t;
+                break;
+            }
+            ++w.kept;
+            if (!keep(t, k)) {
+                stopped = true;
+                break;
+            }
+        }
+        keep_rows(win, w.kept + 1);
+        if (stopped) w.next = -2;
+        return w;
+    }
+    /// After a window: the state takes its first n rows (the rest stay past the position, never read), the drafter's
+    /// seed the last one's normed hidden
+    void keep_rows(const std::vector<int32_t>& win, int n);
+
+    // ---- the state the conversation cache keeps: the window layers' rings, the last row's normed hidden
+    uint64_t state_bytes() const;
+    bool state_out(uint8_t* host);
+    bool state_in(int64_t p, const uint8_t* host);
+    uint64_t kv_bytes(int64_t cells) const;
+    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
+    void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
+    float* hlast = nullptr;                           // the last processed row's normed hidden (the drafter's seed)
+    const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
+    bool logits_held = false;                         // the state brought back held them ...
+    std::vector<float> held_logits;                   // ... these
+};
+
+}   // namespace lamina::gemma4

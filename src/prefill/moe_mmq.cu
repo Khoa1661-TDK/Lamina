@@ -271,6 +271,7 @@ bool supported(int t) {
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_1:   // unsloth's files
         case GGML_TYPE_Q3_K:   // AngelSlim's Hy4-flash Q3_K
+        case GGML_TYPE_Q4_0:   // Gemma 4's quantization-aware files
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
@@ -343,6 +344,7 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_Q4_K: run_case<GGML_TYPE_Q4_K>(ctx, a, prec, s); break;
         case GGML_TYPE_Q5_K: run_case<GGML_TYPE_Q5_K>(ctx, a, prec, s); break;
         case GGML_TYPE_Q6_K: run_case<GGML_TYPE_Q6_K>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q4_0: run_case<GGML_TYPE_Q4_0>(ctx, a, prec, s); break;
         case GGML_TYPE_Q5_0: run_case<GGML_TYPE_Q5_0>(ctx, a, prec, s); break;
         case GGML_TYPE_Q5_1: run_case<GGML_TYPE_Q5_1>(ctx, a, prec, s); break;
         case GGML_TYPE_MXFP4: run_case<GGML_TYPE_MXFP4>(ctx, a, prec, s); break;
@@ -475,6 +477,7 @@ bool run_tab(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args& a, con
         LAMINA_TAB_CASE(GGML_TYPE_Q5_K);
         LAMINA_TAB_CASE(GGML_TYPE_Q2_0);
         LAMINA_TAB_CASE(GGML_TYPE_IQ4_NL);
+        LAMINA_TAB_CASE(GGML_TYPE_Q4_0);
         LAMINA_TAB_CASE(GGML_TYPE_Q5_0);
         LAMINA_TAB_CASE(GGML_TYPE_Q5_1);
         LAMINA_TAB_CASE(GGML_TYPE_Q8_0);

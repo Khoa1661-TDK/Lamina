@@ -60,6 +60,7 @@ enum class DrafterKind {
     DFly2,        ///< Hy4-flash's DFly2: the tencent/Hy4-flash checkpoint's last shard (model.dfly_layers.*)
     DFlash2,      ///< a DFlash2 block drafter: a dflash GGUF with the selector (selector_hidden.weight), which
                   ///< Qwen4-35B-A3B's path runs (RadixArk's dflash-*.gguf)
+    Gemma4Assistant,   ///< Gemma 4's drafter: a gemma4-assistant GGUF (unsloth's mtp-*.gguf beside the model)
 };
 
 /// `path`'s safetensors header, "" where it is no safetensors file (the header alone is read)
@@ -111,6 +112,7 @@ inline DrafterKind drafter_kind(const std::string& path) {
         if (a->s == kDraftLayerArch || (a->s == "qwen4exp" && gguf_mtp_head(f, a->s))) return DrafterKind::DraftLayer;
         if (a->s == "dflash" && f.find("markov_w1.weight") != nullptr) return DrafterKind::DSpark;
         if (a->s == "dflash" && f.find("selector_hidden.weight") != nullptr) return DrafterKind::DFlash2;
+        if (a->s == "gemma4-assistant") return DrafterKind::Gemma4Assistant;
     } catch (const std::exception&) {}
     return DrafterKind::Other;
 }
@@ -122,6 +124,7 @@ inline const char* drafter_kind_name(DrafterKind k) {
         case DrafterKind::DSpark: return "Inkling 2's block drafter (DSpark)";
         case DrafterKind::DFly2: return "Hy4-flash's drafter (DFly2)";
         case DrafterKind::DFlash2: return "a DFlash2 block drafter";
+        case DrafterKind::Gemma4Assistant: return "Gemma 4's drafter (gemma4-assistant)";
         case DrafterKind::Missing: return "not there";
         default: return "no drafter this engine reads";
     }
@@ -139,11 +142,12 @@ struct GgufDrafter {
 /// dspark-).  A model's file, a split model's first shard among them, is none.
 inline GgufDrafter gguf_drafter(const std::string& path) {
     GgufDrafter d;
-    if (const DrafterKind k = drafter_kind(path);
-        k == DrafterKind::DraftLayer || k == DrafterKind::DSpark || k == DrafterKind::DFlash2) {
-        d.what = k == DrafterKind::DSpark    ? "Inkling 2's DSpark"
-                 : k == DrafterKind::DFlash2 ? "DFlash2, Qwen4-35B-A3B's block drafter"
-                                             : "Qwen3.8-Flash-Next's draft layer";
+    if (const DrafterKind k = drafter_kind(path); k == DrafterKind::DraftLayer || k == DrafterKind::DSpark ||
+                                                  k == DrafterKind::DFlash2 || k == DrafterKind::Gemma4Assistant) {
+        d.what = k == DrafterKind::DSpark            ? "Inkling 2's DSpark"
+                 : k == DrafterKind::DFlash2         ? "DFlash2, Qwen4-35B-A3B's block drafter"
+                 : k == DrafterKind::Gemma4Assistant ? "Gemma 4's drafter (gemma4-assistant)"
+                                                     : "Qwen3.8-Flash-Next's draft layer";
         if (k == DrafterKind::DraftLayer) {   // or a qwen4exp model's MTP head (Qwen4-35B-A3B's)
             try {
                 const GgufFile f(path);

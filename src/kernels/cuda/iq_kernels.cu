@@ -42,11 +42,13 @@ __device__ __forceinline__ float swiglu_l(float g, float u, float lim) {
     return silu_fast(g) * u;
 }
 
-/// A layout's activation of a gate and an up value: SwiGLU, or (act 1, Inkling 2's) the gate capped at beta and up at
-/// lbeta, beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)
+/// A layout's activation of a gate and an up value: SwiGLU, (act 1, Inkling 2's) the gate capped at beta and up at
+/// lbeta, beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta), or (act 2, Gemma 4's) ggml's tanh GELU of the gate
+/// times up
 __device__ __forceinline__ float expert_act(float g, float u, const NativeExpertLayout& L) {
     if (L.act == 1)
         return L.act_beta * tanhf(g / L.act_beta) / (1.0f + __expf(-g)) * (L.act_lbeta * tanhf(u / L.act_lbeta));
+    if (L.act == 2) return gelu_tanh(g) * u;
     return swiglu_l(g, u, L.swiglu_limit);
 }
 /// A blob's two scales (its gate/up rows' products, its down rows'), or 1: `which` 0 or 1
@@ -1030,6 +1032,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case GgmlType::Q2_0: dq_shared<GgmlType::Q2_0>(vx, ibs, y, tid); break;
         case GgmlType::Q4_K: dq_shared<GgmlType::Q4_K>(vx, ibs, y, tid); break;
         case GgmlType::Q5_K: dq_shared<GgmlType::Q5_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q4_0: dq_shared<GgmlType::Q4_0>(vx, ibs, y, tid); break;
         case GgmlType::Q5_0: dq_shared<GgmlType::Q5_0>(vx, ibs, y, tid); break;
         case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
         case GgmlType::Q8_0: dq_shared<GgmlType::Q8_0>(vx, ibs, y, tid); break;
@@ -1069,9 +1072,9 @@ bool is_iq(int t) {
     return t == GgmlType::IQ2_XXS || t == GgmlType::IQ2_XS || t == GgmlType::IQ3_XXS || t == GgmlType::IQ4_NL ||
            t == GgmlType::IQ3_S || t == GgmlType::IQ2_S || t == GgmlType::IQ4_XS || t == GgmlType::IQ1_M ||
            t == GgmlType::Q2_0 || t == GgmlType::Q3_K || t == GgmlType::Q4_K || t == GgmlType::Q5_K ||
-           t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q5_0 || t == GgmlType::Q5_1 ||
-           t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 || t == GgmlType::NVFP4 ||
-           (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
+           t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q4_0 || t == GgmlType::Q5_0 ||
+           t == GgmlType::Q5_1 || t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 ||
+           t == GgmlType::NVFP4 || (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
 }
 
 }   // namespace
@@ -1094,6 +1097,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case GgmlType::Q5_K: return (size_t) (n / 256) * sizeof(block_q5_K);
         case GgmlType::Q6_K: return (size_t) (n / 256) * sizeof(block_q6_K);
         case GgmlType::IQ1_S: return (size_t) (n / 256) * sizeof(block_iq1_s);
+        case GgmlType::Q4_0: return (size_t) (n / 32) * sizeof(block_q4_0);
         case GgmlType::Q5_0: return (size_t) (n / 32) * sizeof(block_q5_0);
         case GgmlType::Q5_1: return (size_t) (n / 32) * sizeof(block_q5_1);
         case GgmlType::Q8_0: return (size_t) (n / 32) * sizeof(block_q8_0);

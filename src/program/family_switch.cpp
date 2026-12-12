@@ -1,7 +1,8 @@
 // src/program/family_switch.cpp - lamina-engine's family switch: the command line read for its model file's family
-// (the GGUF header read once), and a file of Qwen3.6-35B-A3B or Qwen3.8-27B (src/qwen35), Hy4-flash (src/hy4) or
-// Inkling 2 (src/inkling2) handed to that path, the --gpu cards written as the path's own flags; Qwen3.8-Flash-Next's
-// file, or one not readable here (its own parse says why), stays with generate.cpp's engine.
+// (the GGUF header read once), and a file of Qwen3.6-35B-A3B or Qwen3.8-27B (src/qwen35), Hy4-flash (src/hy4),
+// Inkling 2 (src/inkling2) or Gemma 4 (src/gemma4) handed to that path, the --gpu cards written as the path's own
+// flags; Qwen3.8-Flash-Next's file, or one not readable here (its own parse says why), stays with generate.cpp's
+// engine.
 #include "family_switch.hpp"
 
 #if defined(LAMINA_HAVE_QWEN35)
@@ -16,6 +17,9 @@
 #endif
 #if defined(LAMINA_HAVE_INKLING2)
 #include "lamina/inkling2/engine.hpp"
+#endif
+#if defined(LAMINA_HAVE_GEMMA4)
+#include "lamina/gemma4/engine.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -56,6 +60,8 @@ struct Qwen35Line {
     bool qwen35() const { return family == lamina::ModelFamily::Qwen35Moe || family == lamina::ModelFamily::Qwen35; }
     bool hy4() const { return family == lamina::ModelFamily::HyV4Flash; }
     bool inkling2() const { return family == lamina::ModelFamily::Inkling2; }
+    bool gemma4() const { return family == lamina::ModelFamily::Gemma4; }
+    bool own_path() const { return qwen35() || hy4() || inkling2() || gemma4(); }
 };
 Qwen35Line qwen35_line(int argc, char** argv) {
     Qwen35Line q;
@@ -417,13 +423,29 @@ int inkling2_switch(Qwen35Line& q) {
 }
 #endif
 
+#if defined(LAMINA_HAVE_GEMMA4)
+/// Gemma 4's switch: the exit code of src/gemma4's path, run on --main-gpu (the first --gpu card's), made current
+/// before its first CUDA call; the path runs on that one GPU (the other cards are left out, said)
+int gemma4_switch(Qwen35Line& q) {
+    const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
+    const int dev = switch_main_gpu(q.main_gpu, gpus);
+    if (dev < 0) return 2;
+    if (!q.second.empty() && q.second != "-1")
+        std::fprintf(stderr, "lamina: --gpu: Gemma 4's path runs on its main GPU alone: the other cards left out\n");
+    cudaSetDevice(dev);
+    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s\n", lamina::model_family_title(q.family), q.arch.c_str(), dev,
+                 gpus[(size_t) dev].name.c_str());
+    return lamina::gemma4::run((int) q.rest.size(), q.rest.data());
+}
+#endif
+
 }   // namespace
 #endif
 
 int lamina::program::family_switch(int argc, char** argv) {
 #if defined(LAMINA_HAVE_QWEN35)
     Qwen35Line q = qwen35_line(argc, argv);
-    if (!q.qwen35() && !q.hy4() && !q.inkling2()) return kOwnFile;
+    if (!q.own_path()) return kOwnFile;
     if (!q.bad.empty()) {
         std::fprintf(stderr, "lamina: %s\n", q.bad.c_str());
         return 2;
@@ -433,6 +455,9 @@ int lamina::program::family_switch(int argc, char** argv) {
 #endif
 #if defined(LAMINA_HAVE_INKLING2)
     if (q.inkling2()) return inkling2_switch(q);
+#endif
+#if defined(LAMINA_HAVE_GEMMA4)
+    if (q.gemma4()) return gemma4_switch(q);
 #endif
     if (q.qwen35()) return qwen35_switch(q);
 #else
@@ -444,7 +469,7 @@ int lamina::program::family_switch(int argc, char** argv) {
 int lamina::program::family_check(int argc, char** argv) {
 #if defined(LAMINA_HAVE_QWEN35)
     Qwen35Line q = qwen35_line(argc, argv);
-    if (!q.qwen35() && !q.hy4() && !q.inkling2()) return kOwnFile;
+    if (!q.own_path()) return kOwnFile;
     if (!q.bad.empty()) {
         std::fprintf(stderr, "lamina: %s\n", q.bad.c_str());
         return 2;
@@ -454,6 +479,9 @@ int lamina::program::family_check(int argc, char** argv) {
 #endif
 #if defined(LAMINA_HAVE_INKLING2)
     if (q.inkling2()) return lamina::inkling2::check_args((int) q.rest.size(), q.rest.data());
+#endif
+#if defined(LAMINA_HAVE_GEMMA4)
+    if (q.gemma4()) return lamina::gemma4::check_args((int) q.rest.size(), q.rest.data());
 #endif
     if (q.qwen35()) return lamina::qwen35::check_args((int) q.rest.size(), q.rest.data());
 #else
