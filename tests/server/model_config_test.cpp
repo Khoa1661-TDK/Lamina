@@ -1,9 +1,9 @@
 // The pieces of -m's config that need no model and no GPU (src/server/model_config.hpp): the preset by the
 // header's architecture and quantizer, the main GPU and the image encoder's, a GPU's name in a config, the cards a
 // config's --main-gpu and --second-gpu name (none for a --main-gpu the engine would not find), the command
-// line's engine options in place of the config's, image projectors told apart by their width, a config written
-// over an earlier one, an earlier config's GPU flags as cards, and the Settings view's
-// reserve on the main card.  The projectors are small GGUF headers written here.  (CPU only.)
+// line's engine options in place of the config's, image projectors by their file name and told apart by their width,
+// a config written over an earlier one, an earlier config's GPU flags as cards, and the Settings view's reserve on
+// the main card.  The projectors are small GGUF headers written here.  (CPU only.)
 #include "config.hpp"
 #include "family.hpp"
 #include "log.hpp"
@@ -336,6 +336,14 @@ int main() {
     json dr_block = {{"args", {"--dfly", "b", "--no-mtp"}}};   // (Hy4-flash's --no-mtp: no form of a drafter's flag)
     lamina::apply_engine_options(dr_block, {{"--no-mtp"}});
     CHECK((args(dr_block) == std::vector<std::string>{"--dfly", "b", "--no-mtp"}));
+
+    // a projector's file name beside a model: "mmproj" anywhere in it and the .gguf extension, either in any case
+    for (const char* name : {"mmproj-F16.gguf", "MMPROJ-other.gguf", "mmproj.gguf", "gemma-4-12b-it-mmproj-bf16.gguf",
+                             "Model.MMProj.GGUF"})
+        CHECK(lamina::projector_name(name));
+    for (const char* name : {"vision.gguf", "mmproj-F16.bin", "mmproj-F16.gguf.part", "mm-proj.gguf", "mmproj", ".gguf",
+                             "mmproj-F16.gguf_file", ""})
+        CHECK(!lamina::projector_name(name));
 
     // projectors: for the model's width only, the smallest first; not one: another architecture, not a GGUF
     std::error_code ec;

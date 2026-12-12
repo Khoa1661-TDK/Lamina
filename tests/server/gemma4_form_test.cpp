@@ -1,9 +1,10 @@
 // tests/server/gemma4_form_test.cpp - Gemma 4's chat form: replies as the model writes them (its tags single tokens,
 // its call language) through ChatForm::Pieces into the output parser, whole and a character at a time - a thought
 // opened or not at the reply's start, a reply that starts inside a thought, an empty thought, a channel no thought's,
-// a thought after the answer, calls with strings, numbers, nested values and none, two calls, a call that ends the
-// thought, a forced call's arguments - and the form's other translations: the server's Qwen-form text for a prompt,
-// a rendered call as Qwen's, the template's kwargs, where a prompt's end says thinking stops. (CPU only.)
+// a thought after the answer, calls with strings, numbers, nested values and none, two calls, a nested dict's quoted
+// key, tags inside strings (their text), a call head closed without its brace, a call that ends the thought, a forced
+// call's arguments - and the form's other translations: the server's Qwen-form text for a prompt, a rendered call as
+// Qwen's, the template's kwargs, where a prompt's end says thinking stops, the stop texts. (CPU only.)
 #include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
@@ -148,6 +149,46 @@ int main() {
             }
             CHECK(g.content.find_first_not_of(" \n") == std::string::npos);
         }
+        {   // a nested dict's quoted key, a colon inside it: the key as it is
+            const Got g = run(
+                {"<|tool_call>", "call:get_weather{", "opts", ":{", kQ, "a:b", kQ, ":", "1", "}", "}", "<tool_call|>"},
+                kOff, false, step);
+            const json want = json::parse(R"({"opts": {"a:b": 1}})");
+            CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather" && g.calls[0].second == want);
+        }
+        {   // the call language's tags inside a string, at the top level and nested, and an HTML-like text: their text
+            const Got g = run({"<|tool_call>",
+                               "call:get_weather{",
+                               "city",
+                               ":",
+                               kQ,
+                               "a ",
+                               "<tool_call|>",
+                               " b ",
+                               "<|channel>",
+                               kQ,
+                               ",",
+                               "opts",
+                               ":{",
+                               "note",
+                               ":",
+                               kQ,
+                               "<turn|>",
+                               "<b>x</b>",
+                               kQ,
+                               "}",
+                               "}",
+                               "<tool_call|>"},
+                              kOff, false, step);
+            const json want =
+                json::parse(R"({"city": "a <tool_call|> b <|channel>", "opts": {"note": "<turn|><b>x</b>"}})");
+            CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather" && g.calls[0].second == want);
+        }
+        {   // a call head closed without its brace: a call without arguments
+            const Got g = run({"<|tool_call>", "call:ping", "<tool_call|>"}, kOff, false, step);
+            CHECK(g.calls.size() == 1 && g.calls[0].first == "ping" && g.calls[0].second == json::object());
+            CHECK(g.content.find_first_not_of(" \n") == std::string::npos);
+        }
         {   // a call in a thought left open ends it
             const Got g = run({"<|channel>", "thought\n", "Calling.", "<|tool_call>", "call:ping{}", "<tool_call|>"},
                               kAsked, true, step);
@@ -172,6 +213,9 @@ int main() {
                           ",n:2}<tool_call|><|tool_response>x<tool_response|>") ==
           "<tool_call>\n<function=f>\n<parameter=a>\nb\n</parameter>\n<parameter=n>\n2\n</parameter>\n</function>\n"
           "</tool_call><|tool_response>x<tool_response|>");
+    // a call's close inside a string value: the string's text, the call closed by the one after it
+    CHECK(kForm.qwen_text("<|tool_call>call:f{a:" + kQ + "x<tool_call|>y" + kQ + "}<tool_call|>") ==
+          "<tool_call>\n<function=f>\n<parameter=a>\nx<tool_call|>y\n</parameter>\n</function>\n</tool_call>");
     // the template's kwargs: thinking on unless turned off, no effort levels
     CHECK(kForm.kwargs(json::object()) == json({{"enable_thinking", true}}));
     CHECK(kForm.kwargs({{"enable_thinking", false}, {"reasoning_effort", "low"}}) ==
@@ -181,8 +225,9 @@ int main() {
     CHECK(kForm.thinks_after("<channel|>") == false && kForm.thinks_after("<tool_response|>") == false);
     CHECK(!kForm.thinks_after("\n").has_value());
     CHECK(kForm.gemma4() && !kForm.qwen());
+    // generation stops at the end of the text, the turn's close, or a tool's response the model would write itself
     const std::vector<std::string_view> stops = kForm.stop_texts();
-    CHECK(stops.size() == 3);
+    CHECK((stops == std::vector<std::string_view>{"<eos>", "<turn|>", "<|tool_response>"}));
 
     std::printf(fails == 0 ? "gemma4_form_test: ok\n" : "gemma4_form_test: %d failed\n", fails);
     return fails == 0 ? 0 : 1;
