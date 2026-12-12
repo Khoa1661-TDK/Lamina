@@ -7,6 +7,7 @@
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/fa_frag.cuh"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"

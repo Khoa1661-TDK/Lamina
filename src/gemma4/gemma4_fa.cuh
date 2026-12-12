@@ -8,8 +8,9 @@
 // tile's K is loaded while the tile before has its values summed, its V while its scores are taken.  Scores in FP32 at
 // scale 1 (the q norm scales), probabilities in FP16, the outputs in FP32.  A window layer's chunk keeps its own K and
 // V apart (Src::sk, sv) until the chunk is done: its ring holds the cells before the chunk.  The full layers' decode
-// attention (k_fa_dec) is the same arithmetic split over chunks of cells (flash-decoding).  Included by
-// gemma4_engine.cu after its headers, inside its anonymous namespace.
+// attention (k_fa_dec) is the same arithmetic split over chunks of cells (flash-decoding).  The queries' fragments and
+// the online softmax: lamina/kernels/fa_frag.cuh.  Included by gemma4_engine.cu after its headers (fa_frag.cuh and
+// fa_tile64.cuh among them), inside its anonymous namespace.
 #pragma once
 
 namespace g4fa {
@@ -17,11 +18,12 @@ namespace g4fa {
 using lamina::kernels::cp_async16;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
-using lamina::kernels::h2;
+using lamina::kernels::kLog2e;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 namespace fa64 = lamina::kernels::fa64;
+namespace fa_frag = lamina::kernels::fa_frag;
 
 constexpr int kBc = 32;          // cells a tile
 constexpr int kSRow = kBc + 8;   // a row's floats in the halves' scores: a half-warp's four rows on distinct banks
@@ -52,16 +54,45 @@ struct Src {
     const __half* sv = nullptr;
 };
 
-using lamina::kernels::fex2_fm;
-using lamina::kernels::kLog2e;
-
 /// a position's cell: its own, or a window layer's place in its ring (the position modulo `ring`)
 __device__ __forceinline__ int cell_slot(int pos, int ring) { return ring ? pos % ring : pos; }
+
+/// Whether a query row sees a cell of a masked tile: never a padding row (`ok` false); up to `last`, and within
+/// `window` of its position `pos` (0: no window)
+struct SeenCells {
+    bool ok;
+    int last, pos, window;
+    __device__ __forceinline__ bool operator()(int cell) const {
+        return ok && cell <= last && (window == 0 || cell > pos - window);
+    }
+};
+
+/// Cells base .. base + n - 1 of KV head kvh (K's or V's: `cells`, `chunk`; chunk null: the cells alone) into a tile
+/// of BC cells through cp.async, a 16-byte piece at a time, each cell's place its own (fa64::load_tile's loop); zeros
+/// past them (which the mask keeps out).  THREADS: the block's.
+template <int HD, int BC, int THREADS>
+__device__ __forceinline__ void load_each(__half* dst, const __half* cells, const __half* chunk, const Src& s, int kvh,
+                                          int HKV, int base, int n, int p0) {
+    constexpr int J = HD / 8;   // a cell's pieces
+    for (int i = (int) threadIdx.x; i < BC * J; i += THREADS) {
+        const int c = i / J, j = i % J;
+        __half* d = dst + fa64::kv_at<HD>(c, j);
+        if (c < n) {
+            const int p = base + c;
+            const __half* row = chunk != nullptr && p >= p0
+                                    ? chunk + ((size_t) (p - p0) * HKV + kvh) * HD
+                                    : cells + ((size_t) kvh * s.cap + cell_slot(p, s.ring)) * HD;
+            cp_async16(d, row + j * 8);
+        } else {
+            *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
+        }
+    }
+}
 
 /// Cells base .. base + n - 1 of KV head kvh (K's or V's: `cells`, `chunk`) into a tile through cp.async, zeros past
 /// them (which the mask keeps out).  A whole tile in one place (the cells without the ring's wrap, or the chunk's own
 /// rows), its rows a stride apart: each thread copies the same 16-byte piece of every (kThreads / (HD / 8))-th cell, at
-/// offsets of its first; any other tile a piece at a time, each cell's place its own.
+/// offsets of its first; any other tile through load_each.
 template <int HD>
 __device__ __forceinline__ void load(__half* dst, const __half* cells, const __half* chunk, const Src& s, int kvh,
                                      int HKV, int base, int n, int p0) {
@@ -88,19 +119,7 @@ __device__ __forceinline__ void load(__half* dst, const __half* cells, const __h
             cp_async16(dst + fa64::kv_at<HD>(c0 + STEP * k, j), g + (size_t) k * STEP * stride);
         return;
     }
-    for (int i = (int) threadIdx.x; i < kBc * J; i += kThreads) {
-        const int c = i / J, j = i % J;
-        __half* d = dst + fa64::kv_at<HD>(c, j);
-        if (c < n) {
-            const int p = base + c;
-            const __half* row = chunk != nullptr && p >= p0
-                                    ? chunk + ((size_t) (p - p0) * HKV + kvh) * HD
-                                    : cells + ((size_t) kvh * s.cap + cell_slot(p, s.ring)) * HD;
-            cp_async16(d, row + j * 8);
-        } else {
-            *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
-        }
-    }
+    load_each<HD, kBc, kThreads>(dst, cells, chunk, s, kvh, HKV, base, n, p0);
 }
 
 /// T query rows' heads at positions p0 + t (q: [T][H][HD], FP32) over their cells into out [T][H][HD].  `window` > 0: a
@@ -125,22 +144,11 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
     const bool okA = rA < TT * G && tA < T, okB = rB < TT * G && tB < T;
     const int posA = p0 + tA, posB = p0 + tB;
     const int upA = PICTURES && okA ? see[tA] : posA, upB = PICTURES && okB ? see[tB] : posB;
+    const SeenCells seenA{okA, upA, posA, window}, seenB{okB, upB, posB, window};
     const size_t qA = okA ? ((size_t) tA * H + kvh * G + rA % G) * HD + hf * kDW : 0;
     const size_t qB = okB ? ((size_t) tB * H + kvh * G + rB % G) * HD + hf * kDW : 0;
-    // the queries as A fragments: a0 (row rA, dims 16k + 2 tig, +1), a1 (row rB), a2 / a3 the same 8 dims on
     unsigned qa[kQSteps][4];
-#pragma unroll
-    for (int k = 0; k < kQSteps; ++k) {
-        const int d = 16 * k + 2 * tig;
-        const float2 x0 = okA ? *reinterpret_cast<const float2*>(q + qA + d) : make_float2(0.f, 0.f);
-        const float2 x1 = okB ? *reinterpret_cast<const float2*>(q + qB + d) : make_float2(0.f, 0.f);
-        const float2 x2 = okA ? *reinterpret_cast<const float2*>(q + qA + d + 8) : make_float2(0.f, 0.f);
-        const float2 x3 = okB ? *reinterpret_cast<const float2*>(q + qB + d + 8) : make_float2(0.f, 0.f);
-        qa[k][0] = h2(x0.x, x0.y);
-        qa[k][1] = h2(x1.x, x1.y);
-        qa[k][2] = h2(x2.x, x2.y);
-        qa[k][3] = h2(x3.x, x3.y);
-    }
+    fa_frag::load_queries(qa, q + qA, q + qB, okA, okB, tig);
     // the cells the block's rows see: [lo, hi)
     int hi = p0 + min(t0 + TT, T);
     const int lo = window > 0 ? max(0, p0 + t0 - window + 1) : 0;
@@ -208,52 +216,10 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
                 s[n][3] += b.y;
             }
         }
-        // the mask (causal, the window) where a row of the block may not see a cell of the tile, the rows' maxima over
-        // their quads
+        // the mask (causal, the window) where a row of the block may not see a cell of the tile
         const bool masked = base + kBc > open_hi || base < open_lo;
-        float xA = -INFINITY, xB = -INFINITY;
-#pragma unroll
-        for (int n = 0; n < 4; ++n)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int cell = base + 8 * n + 2 * tig + e;
-                const bool seeA = !masked || (okA && cell <= upA && (window == 0 || cell > posA - window));
-                const bool seeB = !masked || (okB && cell <= upB && (window == 0 || cell > posB - window));
-                s[n][e] = seeA ? s[n][e] * kLog2e : -INFINITY;
-                s[n][2 + e] = seeB ? s[n][2 + e] * kLog2e : -INFINITY;
-                xA = fmaxf(xA, s[n][e]);
-                xB = fmaxf(xB, s[n][2 + e]);
-            }
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
-        const float nA = fmaxf(mA, xA), nB = fmaxf(mB, xB);
-        const bool eA = nA == -INFINITY, eB = nB == -INFINITY;   // no cell seen yet
-        const float aA = eA ? 1.f : fex2_fm(mA - nA), aB = eB ? 1.f : fex2_fm(mB - nB);
-        mA = nA;
-        mB = nB;
-        // the probabilities as the A fragments of the tile's two 16-cell steps, the lane's part of the rows' sums
-        unsigned pa[2][4];
-        float sA = 0.f, sB = 0.f;
-#pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            const float p0A = eA ? 0.f : fex2_fm(s[n][0] - nA), p1A = eA ? 0.f : fex2_fm(s[n][1] - nA);
-            const float p0B = eB ? 0.f : fex2_fm(s[n][2] - nB), p1B = eB ? 0.f : fex2_fm(s[n][3] - nB);
-            sA += p0A + p1A;
-            sB += p0B + p1B;
-            pa[n >> 1][(n & 1) * 2] = h2(p0A, p1A);
-            pa[n >> 1][(n & 1) * 2 + 1] = h2(p0B, p1B);
-        }
-        lA = lA * aA + sA;
-        lB = lB * aB + sB;
-#pragma unroll
-        for (int n = 0; n < kOTiles; ++n) {
-            o[n][0] *= aA;
-            o[n][1] *= aA;
-            o[n][2] *= aB;
-            o[n][3] *= aB;
-        }
+        unsigned pa[2][4];   // the probabilities: the tile's two 16-cell steps
+        fa_frag::online_softmax(s, base, tig, masked, kLog2e, seenA, seenB, mA, mB, lA, lB, pa, o);
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk)
 #pragma unroll
@@ -269,10 +235,8 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
         cp_commit();
     }
     // the output divided by the rows' sums
-    lA += __shfl_xor_sync(0xffffffffu, lA, 1);
-    lA += __shfl_xor_sync(0xffffffffu, lA, 2);
-    lB += __shfl_xor_sync(0xffffffffu, lB, 1);
-    lB += __shfl_xor_sync(0xffffffffu, lB, 2);
+    lA = fa_frag::quad_sum(lA);
+    lB = fa_frag::quad_sum(lB);
     const float iA = lA > 0.f ? 1.f / lA : 0.f, iB = lB > 0.f ? 1.f / lB : 0.f;
 #pragma unroll
     for (int n = 0; n < kOTiles; ++n) {
@@ -306,7 +270,7 @@ template <int HD, int MT>
 __global__ void __launch_bounds__(dec_threads<HD, MT>())
 k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, int T, int H, int window, int chunk,
          int n_chunk, float* __restrict__ pacc, float* __restrict__ pm, float* __restrict__ pl) {
-    constexpr int NP = dec_parts<HD>(), KS = kDecDW / 16, OT = kDecDW / 8, J = HD / 8, R = 16 * MT;
+    constexpr int NP = dec_parts<HD>(), KS = kDecDW / 16, OT = kDecDW / 8, R = 16 * MT;
     extern __shared__ __align__(16) unsigned char dec_raw[];
     DecSmem<HD, MT>& sm = *reinterpret_cast<DecSmem<HD, MT>*>(dec_raw);
     const int w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31, tig = lane & 3;
@@ -325,34 +289,15 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
     if (c0 >= end) return;
     // every row of the block sees the cells [open_lo, open_hi): a tile within them needs no mask
     const int open_hi = p_first + t_first + 1, open_lo = window > 0 ? p_first + t_last - window + 1 : 0;
+    const SeenCells seenA{okA, posA, posA, window}, seenB{okB, posB, posB, window};
     auto load = [&](__half* dst, const __half* cells, int base) {   // a tile's cells from base, zeros past `end`
         const int n = min(kDecBc, end - base);
-        for (int i = (int) threadIdx.x; i < kDecBc * J; i += dec_threads<HD, MT>()) {
-            const int cell = i / J, j = i % J;
-            __half* d = dst + fa64::kv_at<HD>(cell, j);
-            if (cell < n) {
-                const int p = base + cell;
-                cp_async16(d, cells + ((size_t) kvh * c.cap + cell_slot(p, c.ring)) * HD + j * 8);
-            } else {
-                *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
-            }
-        }
+        load_each<HD, kDecBc, dec_threads<HD, MT>()>(dst, cells, nullptr, c, kvh, HKV, base, n, 0);
     };
     const size_t qA = okA ? ((size_t) tA * H + kvh * G + rA % G) * HD + part * kDecDW : 0;
     const size_t qB = okB ? ((size_t) tB * H + kvh * G + rB % G) * HD + part * kDecDW : 0;
     unsigned qa[KS][4];
-#pragma unroll
-    for (int k = 0; k < KS; ++k) {
-        const int d = 16 * k + 2 * tig;
-        const float2 x0 = okA ? *reinterpret_cast<const float2*>(q + qA + d) : make_float2(0.f, 0.f);
-        const float2 x1 = okB ? *reinterpret_cast<const float2*>(q + qB + d) : make_float2(0.f, 0.f);
-        const float2 x2 = okA ? *reinterpret_cast<const float2*>(q + qA + d + 8) : make_float2(0.f, 0.f);
-        const float2 x3 = okB ? *reinterpret_cast<const float2*>(q + qB + d + 8) : make_float2(0.f, 0.f);
-        qa[k][0] = h2(x0.x, x0.y);
-        qa[k][1] = h2(x1.x, x1.y);
-        qa[k][2] = h2(x2.x, x2.y);
-        qa[k][3] = h2(x3.x, x3.y);
-    }
+    fa_frag::load_queries(qa, q + qA, q + qB, okA, okB, tig);
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
     float o[OT][4];   // n-tile n: dims 8 n .. + 7 of the warp's part, rows rA (0, 1) and rB (2, 3)
 #pragma unroll
@@ -399,64 +344,22 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
             }
         }
         const bool masked = base + kDecBc > open_hi || base < open_lo;
-        float xA = -INFINITY, xB = -INFINITY;
-#pragma unroll
-        for (int n = 0; n < 2; ++n)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int cell = base + 8 * n + 2 * tig + e;
-                const bool seeA = !masked || (okA && cell <= posA && (window == 0 || cell > posA - window));
-                const bool seeB = !masked || (okB && cell <= posB && (window == 0 || cell > posB - window));
-                s[n][e] = seeA ? s[n][e] * kLog2e : -INFINITY;
-                s[n][2 + e] = seeB ? s[n][2 + e] * kLog2e : -INFINITY;
-                xA = fmaxf(xA, s[n][e]);
-                xB = fmaxf(xB, s[n][2 + e]);
-            }
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
-        const float nA = fmaxf(mA, xA), nB = fmaxf(mB, xB);
-        const bool eA = nA == -INFINITY, eB = nB == -INFINITY;
-        const float aA = eA ? 1.f : fex2_fm(mA - nA), aB = eB ? 1.f : fex2_fm(mB - nB);
-        mA = nA;
-        mB = nB;
-        unsigned pa[4];
-        float sA = 0.f, sB = 0.f;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const float p0A = eA ? 0.f : fex2_fm(s[n][0] - nA), p1A = eA ? 0.f : fex2_fm(s[n][1] - nA);
-            const float p0B = eB ? 0.f : fex2_fm(s[n][2] - nB), p1B = eB ? 0.f : fex2_fm(s[n][3] - nB);
-            sA += p0A + p1A;
-            sB += p0B + p1B;
-            pa[n * 2] = h2(p0A, p1A);
-            pa[n * 2 + 1] = h2(p0B, p1B);
-        }
-        lA = lA * aA + sA;
-        lB = lB * aB + sB;
-#pragma unroll
-        for (int n = 0; n < OT; ++n) {
-            o[n][0] *= aA;
-            o[n][1] *= aA;
-            o[n][2] *= aB;
-            o[n][3] *= aB;
-        }
+        unsigned pa[1][4];   // the probabilities: the tile's one 16-cell step
+        fa_frag::online_softmax(s, base, tig, masked, kLog2e, seenA, seenB, mA, mB, lA, lB, pa, o);
 #pragma unroll
         for (int n2 = 0; n2 < OT / 2; ++n2) {
             unsigned b[4];
             ldsm4t(b, sm.v + fa64::kv_at<HD>(((li & 1) << 3) + lr, part * (kDecDW / 8) + 2 * n2 + (li >> 1)));
-            mma16816(o[2 * n2], pa, b[0], b[1]);
-            mma16816(o[2 * n2 + 1], pa, b[2], b[3]);
+            mma16816(o[2 * n2], pa[0], b[0], b[1]);
+            mma16816(o[2 * n2 + 1], pa[0], b[2], b[3]);
         }
         cp_wait<0>();      // the next tile's K
         __syncthreads();   // V and the scores read, the next K in place: the next tile's V into its stage
         if (base + kDecBc < end) load(sm.v, c.v, base + kDecBc);
         cp_commit();
     }
-    lA += __shfl_xor_sync(0xffffffffu, lA, 1);
-    lA += __shfl_xor_sync(0xffffffffu, lA, 2);
-    lB += __shfl_xor_sync(0xffffffffu, lB, 1);
-    lB += __shfl_xor_sync(0xffffffffu, lB, 2);
+    lA = fa_frag::quad_sum(lA);
+    lB = fa_frag::quad_sum(lB);
     // the partials, as k_attn_dec writes them: the maximum in natural units (the scores were in base 2)
     const size_t oA = ((size_t) tA * H + kvh * G + rA % G) * n_chunk + blockIdx.x;
     const size_t oB = ((size_t) tB * H + kvh * G + rB % G) * n_chunk + blockIdx.x;
