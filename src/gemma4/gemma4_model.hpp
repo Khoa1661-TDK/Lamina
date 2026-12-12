@@ -64,8 +64,8 @@ struct Drafter {
 };
 
 /// Where the model's layers go: the GPUs a layer split may take, in order (the first the current one), the layers each
-/// takes (empty: the fewest that hold the model, each filled in turn), the VRAM each leaves free, and the context's
-/// cells and a prompt chunk's rows the plan keeps room for
+/// takes (empty: the fewest that hold the model, each filled in turn), the VRAM each leaves free (one a GPU), and the
+/// context's cells and a prompt chunk's rows the plan keeps room for
 struct Placement {
     std::vector<int> devs;
     std::vector<int> split;

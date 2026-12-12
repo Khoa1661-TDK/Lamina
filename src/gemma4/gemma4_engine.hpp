@@ -181,8 +181,8 @@ struct Engine : Card {
     lamina::program::HeadSampler sampler{kMaxT};
     lamina::program::BiasRow logit_bias;
 
-    /// The buffers and cells on each card for `max_ctx` cells (0: what every card's free VRAM above its `reserve`
-    /// holds, up to the trained context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's
+    /// The buffers and cells on each card for `max_ctx` cells (0: what every card's free VRAM above its `reserve`, one
+    /// a stage, holds, up to the trained context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's
     /// forwards), doubled up to `prefill_max` while each card holds the whole context beside them
     void init(Model& model, int64_t max_ctx, int prefill, int prefill_max, const std::vector<uint64_t>& reserve);
     /// The VRAM a card's part of the engine takes beside its weights and cells, from the model's geometry: its rows'

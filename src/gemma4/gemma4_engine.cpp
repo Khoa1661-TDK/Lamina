@@ -4,7 +4,6 @@
 #include "gemma4_engine.hpp"
 
 #include "lamina/core/device_memory.hpp"
-#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -234,9 +233,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         chunk_bytes[(size_t) s] += part_bytes;
         ring_bytes[(size_t) s] += (size_t) chunks_swa * part_bytes;
     }
-    const auto rsv = [&](int s) {
-        return (size_t) s < reserve.size() ? reserve[(size_t) s] : lamina::core::gpu_default_reserve(dev);
-    };
+    const auto rsv = [&](int s) { return reserve[(size_t) s]; };
     auto free_vram = [] {
         size_t fr = 0, tot = 0;
         CK(cudaDeviceSynchronize());

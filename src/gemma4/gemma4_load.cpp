@@ -199,8 +199,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
             size_t fr = 0, tot = 0;
             CK(lamina::core::device_mem_info(&fr, &tot));
             const uint64_t keep =
-                (i < where.reserve.size() ? where.reserve[i] : lamina::core::gpu_default_reserve(devs[i])) +
-                Engine::card_bytes(m, std::max(kMaxT, where.chunk), cells, floats, bf16_experts);
+                where.reserve[i] + Engine::card_bytes(m, std::max(kMaxT, where.chunk), cells, floats, bf16_experts);
             room.push_back(fr > keep ? fr - keep : 0);
         }
         CK(cudaSetDevice(devs[0]));
