@@ -209,7 +209,7 @@ struct Serve {
                 E.end_logits = nullptr;
             }
         } else {
-            CK(cudaMemcpyAsync(E.logits, r.lg.data(), r.lg.size() * 4, cudaMemcpyHostToDevice, E.st));
+            CK(cudaMemcpyAsync(E.logits, r.lg.data(), r.lg.size() * sizeof(float), cudaMemcpyHostToDevice, E.st));
         }
         return true;
     }

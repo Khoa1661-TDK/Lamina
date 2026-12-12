@@ -10,9 +10,12 @@
 
 namespace lamina {
 
+/// "blk.<layer>."
+inline std::string block_prefix(int64_t layer) { return "blk." + std::to_string(layer) + "."; }
+
 /// "blk.<layer>.<suffix>"
 inline std::string block_name(int64_t layer, std::string_view suffix) {
-    return "blk." + std::to_string(layer) + "." + std::string(suffix);
+    return block_prefix(layer) + std::string(suffix);
 }
 
 /// The layer of a "blk.<digits>.<rest>" name (`rest`, where given, set to what follows the digits' dot), else -1

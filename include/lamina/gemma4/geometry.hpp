@@ -25,6 +25,7 @@
 // `nextn.post_projection` gives the state of its next step.  Header-only and GPU-free.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 
 #include <cstdint>
@@ -233,7 +234,7 @@ using lamina::TensorWant;
 /// shared layer's K/V projections are not read.
 inline std::vector<TensorWant> layer_tensors(const Geometry& g, int64_t l) {
     const int64_t N = g.n_embd, Q = g.q_width(l), KV = g.kv_width(l), HD = g.head_dim(l), F = g.n_ff[(size_t) l];
-    const std::string b = "blk." + std::to_string(l) + ".";
+    const std::string b = block_prefix(l);
     const bool shared = g.kv_layer(l) != l;
     std::vector<TensorWant> t = {
         {b + "attn_norm.weight", {N}},
@@ -301,7 +302,7 @@ inline std::vector<TensorWant> draft_tensors(const DraftGeometry& d) {
                                  {"nextn.pre_projection.weight", {2 * NT, N}},
                                  {"nextn.post_projection.weight", {N, NT}}};
     for (int64_t l = 0; l < d.n_layers; ++l) {
-        const std::string b = "blk." + std::to_string(l) + ".";
+        const std::string b = block_prefix(l);
         const int64_t Q = d.q_width(l), HD = d.head_dim(l);
         for (TensorWant w : std::vector<TensorWant>{{b + "attn_norm.weight", {N}},
                                                     {b + "attn_q.weight", {N, Q}},

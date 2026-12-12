@@ -7,6 +7,7 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/gemma4/split.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -89,7 +90,9 @@ uint64_t partial_bytes(const Model& m, int64_t ctx, int chunks_swa) {
 /// Engine::row_buffers' passes: the bytes the buffers would take, or the buffers allocated and zeroed
 struct CountBytes {
     size_t bytes = 0;
-    void add(size_t b) { bytes += (std::max<size_t>(b, 256) + kAllocGrain - 1) / kAllocGrain * kAllocGrain; }
+    void add(size_t b) {
+        bytes += (std::max(b, lamina::core::kMinAllocBytes) + kAllocGrain - 1) / kAllocGrain * kAllocGrain;
+    }
     template <class T> void operator()(T*& /*p*/, size_t n) { add(n * sizeof(T)); }
     void operator()(void*& /*p*/, size_t n) { add(n); }
 };
@@ -215,7 +218,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
             rcur = dzero<int32_t>((size_t) E);
             rbounds = dzero<int32_t>((size_t) E + 1);
             rmax = dzero<int32_t>(1);
-            CK(lamina::core::hmalloc(&hroute, ((size_t) E + 2) * 4, cudaHostAllocDefault));
+            CK(lamina::core::hmalloc(&hroute, ((size_t) E + 2) * sizeof(int32_t), cudaHostAllocDefault));
         }
     });
     // each card's context bytes: its full layers' cells and the decode attention's partials over them, a chunk of
@@ -262,7 +265,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         row_buffers(tmax, alloc);
         pos0 = tok_pos;
         tok = tok_pos + 1;
-        CK(lamina::core::hmalloc(&hpin, ((size_t) tmax + 1) * 4, cudaHostAllocDefault));
+        CK(lamina::core::hmalloc(&hpin, ((size_t) tmax + 1) * sizeof(int32_t), cudaHostAllocDefault));
         if (use_mmq && g.moe()) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     if (tmax > kMaxT)
@@ -280,7 +283,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
             std::fprintf(stderr,
                          "lamina: the free VRAM of GPU %d (%.2f GiB above the %.2f GiB reserve) holds no context's "
                          "cells (--max-context N sets one)\n",
-                         dev, (double) room / (1ull << 30), (double) rsv(s) / (1ull << 30));
+                         dev, (double) room / lamina::kGiB, (double) rsv(s) / lamina::kGiB);
             throw lamina::core::Fatal{1};
         });
     }
@@ -330,7 +333,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     }
     each_card([&](int) {
         const size_t fr = free_vram();
-        if (S > 1) std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", dev, (double) fr / (1ull << 30));
+        if (S > 1) std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", dev, (double) fr / lamina::kGiB);
     });
     if (S > 1) {   // (the hand-offs' peer copies: the pairs' access by --p2p)
         std::vector<std::pair<int, int>> crossings{{m->stage_dev.back(), m->stage_dev.front()}};
@@ -376,7 +379,7 @@ void Engine::stage_pictures(int T) {
         for (const auto& pc : img->pictures)
             for (int64_t p = std::max(pc.cell, pos); p < std::min(pc.cell + pc.n, pos + T); ++p)
                 h_map[tmax + (p - pos)] = (int32_t) (pc.cell + pc.n - 1);
-        if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) 2 * tmax * 4, cudaMemcpyHostToDevice, st));
+        if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) 2 * tmax * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     });
 }
 
@@ -402,12 +405,12 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
 void Engine::host_logits(int r, std::vector<float>& out) {
     const int64_t V = m->g.n_vocab;
     out.resize((size_t) V);
-    CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * V, (size_t) V * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * V, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
 }
 
 void Engine::host_picks(int n, int32_t* out) {
-    CK(cudaMemcpyAsync(out, pick, (size_t) n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(out, pick, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
 }
 
@@ -427,7 +430,7 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
     h_draft->tok = tok_x;
     CK(cudaMemcpyAsync(d_pos, h_draft->pos, sizeof(h_draft->pos), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pick, &h_draft->tok, sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_h, hn, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
+    CK(cudaMemcpyAsync(d_h, hn, (size_t) m->g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
     for (int i = 0; i < n; ++i) {
         if (use_graphs) {
             if (!gdraft) gdraft = lamina::core::graph_capture(st, [&] { draft_step(); });
@@ -447,8 +450,8 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
 void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
-    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (n - 1) * m->g.n_embd, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToDevice,
-                       st));
+    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (n - 1) * m->g.n_embd, (size_t) m->g.n_embd * sizeof(float),
+                       cudaMemcpyDeviceToDevice, st));
 }
 
 // ---- the state the conversation cache keeps: each window layer's ring (K then V), then hlast, then the logits of a
@@ -479,15 +482,15 @@ bool Engine::state_out(uint8_t* host) {
         p += 2 * n;
     }
     use_card(n_cards() - 1);
-    CK(cudaMemcpyAsync(p, hlast, (size_t) m->g.n_embd * 4, cudaMemcpyDeviceToHost, st));
-    p += (size_t) m->g.n_embd * 4;
+    CK(cudaMemcpyAsync(p, hlast, (size_t) m->g.n_embd * sizeof(float), cudaMemcpyDeviceToHost, st));
+    p += (size_t) m->g.n_embd * sizeof(float);
     int64_t flag = 0;
     if (end_logits != nullptr) {
-        std::memcpy(p, end_logits->data(), end_logits->size() * 4);
+        std::memcpy(p, end_logits->data(), end_logits->size() * sizeof(float));
         flag = 1;
     }
     if (!sync_cards()) throw lamina::core::Fatal{1};
-    std::memcpy(p + (size_t) m->g.n_vocab * 4, &flag, 8);
+    std::memcpy(p + (size_t) m->g.n_vocab * sizeof(float), &flag, sizeof(flag));
     return true;
 }
 
@@ -503,10 +506,10 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
         p += 2 * n;
     }
     use_card(n_cards() - 1);
-    CK(cudaMemcpyAsync(hlast, p, (size_t) m->g.n_embd * 4, cudaMemcpyHostToDevice, st));
-    p += (size_t) m->g.n_embd * 4;
+    CK(cudaMemcpyAsync(hlast, p, (size_t) m->g.n_embd * sizeof(float), cudaMemcpyHostToDevice, st));
+    p += (size_t) m->g.n_embd * sizeof(float);
     int64_t flag = 0;
-    std::memcpy(&flag, p + (size_t) m->g.n_vocab * 4, 8);
+    std::memcpy(&flag, p + (size_t) m->g.n_vocab * sizeof(float), sizeof(flag));
     logits_held = flag != 0;
     if (logits_held) held_logits.assign((const float*) p, (const float*) p + m->g.n_vocab);
     if (!sync_cards()) throw lamina::core::Fatal{1};

@@ -113,39 +113,42 @@ inline cudaError_t hfree(void* p) {
     return cudaFreeHost(p);
 }
 
-// What the run cannot go on without (LAMINA_CK ends it where it is refused): `n` T's, 256 bytes at least, of device
-// memory, and of pinned host memory every GPU may copy from (portable); zeroed where the name says so (pages given back
-// and taken again are not), dzero's zeros landed when it returns (cudaMemset's default stream, which the engine's
-// non-blocking streams do not wait for).
+/// the bytes an allocation of dalloc's and its kind takes at least
+inline constexpr size_t kMinAllocBytes = 256;
+
+// What the run cannot go on without (LAMINA_CK ends it where it is refused): `n` T's, kMinAllocBytes at least, of
+// device memory, and of pinned host memory every GPU may copy from (portable); zeroed where the name says so (pages
+// given back and taken again are not), dzero's zeros landed when it returns (cudaMemset's default stream, which the
+// engine's non-blocking streams do not wait for).
 template <class T> T* dalloc(size_t n) {
     void* p = nullptr;
-    LAMINA_CK(cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 256)));
+    LAMINA_CK(cudaMalloc(&p, std::max(n * sizeof(T), kMinAllocBytes)));
     own(&Owned::dev, p);
     return (T*) p;
 }
 template <class T> T* dzero(size_t n) {
     T* p = dalloc<T>(n);
-    LAMINA_CK(cudaMemset(p, 0, std::max<size_t>(n * sizeof(T), 256)));
+    LAMINA_CK(cudaMemset(p, 0, std::max(n * sizeof(T), kMinAllocBytes)));
     LAMINA_CK(cudaStreamSynchronize(nullptr));
     return p;
 }
 template <class T> T* halloc(size_t n) {
     void* p = nullptr;
-    LAMINA_CK(cudaHostAlloc(&p, std::max<size_t>(n * sizeof(T), 256), cudaHostAllocPortable));
+    LAMINA_CK(cudaHostAlloc(&p, std::max(n * sizeof(T), kMinAllocBytes), cudaHostAllocPortable));
     own(&Owned::pinned, p);
     return (T*) p;
 }
 template <class T> T* hzero(size_t n) {
     T* p = halloc<T>(n);
-    std::memset((void*) p, 0, std::max<size_t>(n * sizeof(T), 256));
+    std::memset((void*) p, 0, std::max(n * sizeof(T), kMinAllocBytes));
     return p;
 }
 /// Zeroed pinned host memory the GPUs read through the mapping: the host's pointer, the current GPU's in *dev
 template <class T> T* hmapped(size_t n, T** dev) {
     void* p = nullptr;
-    LAMINA_CK(cudaHostAlloc(&p, std::max<size_t>(n * sizeof(T), 256), cudaHostAllocMapped | cudaHostAllocPortable));
+    LAMINA_CK(cudaHostAlloc(&p, std::max(n * sizeof(T), kMinAllocBytes), cudaHostAllocMapped | cudaHostAllocPortable));
     own(&Owned::pinned, p);
-    std::memset(p, 0, std::max<size_t>(n * sizeof(T), 256));
+    std::memset(p, 0, std::max(n * sizeof(T), kMinAllocBytes));
     LAMINA_CK(cudaHostGetDevicePointer((void**) dev, p, 0));
     return (T*) p;
 }

@@ -34,6 +34,8 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+constexpr int kReadAheadThreads = 8;   // the file's reads in flight (GgufLoader::read_ahead)
+
 int current_device() {
     int dev = 0;
     CK(cudaGetDevice(&dev));
@@ -57,7 +59,7 @@ struct Loader : lamina::core::GgufLoader {
         return w;
     }
     const float* vec(const std::string& name) {
-        bytes += find(name)->elements() * 4;
+        bytes += find(name)->elements() * sizeof(float);
         return f32(name);
     }
     /// A one-value tensor's value on the host (layer_output_scale), 1 where the file has none
@@ -81,7 +83,7 @@ struct Loader : lamina::core::GgufLoader {
 
 /// The attention part both files share: a layer's heads, its RoPE, its norms and the query and output projections
 void attention(Loader& L, const Heads& h, int64_t l, Layer& y) {
-    const std::string p = "blk." + std::to_string(l) + ".";
+    const std::string p = lamina::block_prefix(l);
     y.full = h.full(l);
     y.hd = (int) h.head_dim(l);
     y.n_head = (int) h.n_head;
@@ -104,7 +106,7 @@ void attention(Loader& L, const Heads& h, int64_t l, Layer& y) {
 /// The 26B-A4B's routed experts of layer l as native blobs [gate | up | down] (the fused gate/up tensor's rows are the
 /// gate's, then the up's), uploaded as they are filled; the router and its norms
 bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err) {
-    const std::string p = "blk." + std::to_string(l) + ".";
+    const std::string p = lamina::block_prefix(l);
     y.router = L.vec(p + "ffn_gate_inp.weight");
     y.router_scale = L.vec(p + "ffn_gate_inp.scale");
     y.pre_ffw2 = L.vec(p + "pre_ffw_norm_2.weight");
@@ -179,7 +181,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     } else {
         const int64_t cells = where.ctx > 0 ? where.ctx : std::min<int64_t>(g.n_ctx, kPlanCells);
         std::vector<uint64_t> cost((size_t) nl, 0);
-        uint64_t last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * 4;   // (the logits too)
+        uint64_t last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits too)
         bool floats = false, bf16_experts = false;   // (as init finds them: the router is read as floats)
         for (size_t si = 0; si < gm.size(); ++si)
             for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
@@ -239,7 +241,8 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     const Geometry& g = m.g;
     const int S = (int) m.stage_dev.size();
     Loader L(gm, m.weights);
-    if (!L.read_ahead([](const std::string& n) { return n.find("_exps.weight") == std::string::npos; }, 8, false, err))
+    if (!L.read_ahead([](const std::string& n) { return n.find("_exps.weight") == std::string::npos; },
+                      kReadAheadThreads, false, err))
         return false;
     std::vector<uint64_t> stage_bytes((size_t) S, 0);
     m.layers.resize((size_t) g.n_layers);
@@ -255,7 +258,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
         }
         for (int64_t l = m.stage_begin(s); l < m.stage_end[(size_t) s]; ++l) {
             Layer& y = m.layers[(size_t) l];
-            const std::string p = "blk." + std::to_string(l) + ".";
+            const std::string p = lamina::block_prefix(l);
             attention(L, g, l, y);
             if (y.full) y.rope_ff = rope_ff;
             y.kv_layer = (int) g.kv_layer(l);
@@ -285,12 +288,12 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     if (!L.send(err)) return false;
     L.drop_ahead();
     for (int64_t l = 0; g.moe() && l < g.n_layers; ++l) {   // a layer's experts in host memory at a time
-        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::string p = lamina::block_prefix(l);
         const int s = m.stage_of(l);
         CK(cudaSetDevice(m.stage_dev[(size_t) s]));
         const uint64_t before = L.bytes;
-        if (!L.read_ahead([&](const std::string& n) { return n.starts_with(p) && n.ends_with("_exps.weight"); }, 8,
-                          false, err) ||
+        if (!L.read_ahead([&](const std::string& n) { return n.starts_with(p) && n.ends_with("_exps.weight"); },
+                          kReadAheadThreads, false, err) ||
             !experts(L, g, l, m.layers[(size_t) l], err) || !L.send(err))
             return false;
         stage_bytes[(size_t) s] += L.bytes - before;
