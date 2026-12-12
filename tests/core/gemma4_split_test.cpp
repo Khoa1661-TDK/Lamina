@@ -105,6 +105,26 @@ int main() {
     std::printf("random: %d splits, %d spread past fill_stages' ends\n", cases, spread);
     check(same_cards, "random: split_stages on fill_stages' cards, none where it finds none");
     check(within, "random: every card within its room, the drafter's layers on the last");
+    // the engine's sizing: a prompt chunk's rows doubled while every card holds them, the context in whole chunks
+    {
+        const auto bytes = [](int t) { return (uint64_t) t * 100; };
+        check(lamina::gemma4::grown_rows(1024, 4096, {500000, 900000}, {50000, 100000}, bytes) == 4096, "rows: room");
+        check(lamina::gemma4::grown_rows(1024, 4096, {500000, 300000}, {50000, 100000}, bytes) == 1024,
+              "rows: a card short of 2,048");
+        check(lamina::gemma4::grown_rows(1024, 8192, {500000, 900000}, {50000, 100000}, bytes) == 4096,
+              "rows: 8,192 past the first card");
+        check(lamina::gemma4::grown_rows(1024, 1024, {1, 1}, {0, 0}, bytes) == 1024, "rows: no doubling asked");
+        int short_card = 0;
+        check(lamina::gemma4::context_cells(131072, 256, {10000, 20000}, {1000, 2000}, {100, 200}, short_card) ==
+                      90 * 256 &&
+                  short_card == -1,
+              "context: the smaller card's chunks");
+        check(lamina::gemma4::context_cells(4096, 256, {10000}, {1000}, {100}, short_card) == 4096 && short_card == -1,
+              "context: the trained context");
+        check(lamina::gemma4::context_cells(131072, 256, {10000, 2000}, {1000, 2000}, {100, 200}, short_card) == 0 &&
+                  short_card == 1,
+              "context: a card without room");
+    }
     std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
     return failed ? 1 : 0;
 }

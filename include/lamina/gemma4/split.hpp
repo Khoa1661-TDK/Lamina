@@ -30,6 +30,36 @@ inline uint64_t cell_bytes(const Geometry& g, int64_t l) {
     return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
 }
 
+/// A prompt chunk's rows: doubled from `rows` up to `most` while every card's free bytes hold its `keep` (its reserve,
+/// rings and the whole context's cells) and the rows' buffers (bytes(rows))
+template <class Bytes>
+int grown_rows(int rows, int most, const std::vector<uint64_t>& free, const std::vector<uint64_t>& keep, Bytes bytes) {
+    for (int t = rows * 2; t <= most; t *= 2) {
+        const uint64_t b = bytes(t);
+        for (size_t s = 0; s < free.size(); ++s)
+            if (free[s] < keep[s] + b) return rows;
+        rows = t;
+    }
+    return rows;
+}
+
+/// The context every card holds, up to `most` cells: its free bytes past its `keep` (its reserve and rings) in whole
+/// chunks of `chunk_cells` cells, `chunk[s]` bytes each.  `short_card`: the first card at which the context falls below
+/// a chunk (-1: none)
+inline int64_t context_cells(int64_t most, int64_t chunk_cells, const std::vector<uint64_t>& free,
+                             const std::vector<uint64_t>& keep, const std::vector<uint64_t>& chunk, int& short_card) {
+    short_card = -1;
+    for (size_t s = 0; s < free.size(); ++s) {
+        const uint64_t room = free[s] > keep[s] ? free[s] - keep[s] : 0;
+        most = std::min<int64_t>(most, (int64_t) (room / chunk[s]) * chunk_cells);
+        if (most < chunk_cells) {
+            short_card = (int) s;
+            return most;
+        }
+    }
+    return most;
+}
+
 /// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their
 /// cells), else the last alone
 inline int last_card_from(const Geometry& g, bool drafter) {

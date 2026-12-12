@@ -141,7 +141,7 @@ struct Card {
 };
 
 struct Engine : Card {
-    Model* m = nullptr;
+    const Model* m = nullptr;
     int64_t ctx = 0;            // the full layers' cells
     int64_t ring = 0;           // a window layer's ring: the window and a window's rows
     int tmax = kMaxT;           // rows a forward takes: a prompt chunk's (--prefill), at least a window's
@@ -190,9 +190,14 @@ struct Engine : Card {
     /// buffers at a prompt chunk of `rows` (MMQ's, `float_mats`: the F16 and BF16 matrices' input), the decode
     /// attention's partials over `ctx` cells and kCardSlack (gemma4_load.cpp's plan)
     static uint64_t card_bytes(const Model& m, int rows, int64_t ctx, bool float_mats, bool bf16_experts);
+    /// The sizes row_buffers settles beside the buffers: the split sums' scratch bytes, MMQ's row map's rows
+    struct RowSizes {
+        size_t gemm_scratch = 0;
+        int64_t ident_rows = 0;
+    };
     /// The buffers a forward of T rows takes, each through take(buffer, count): CountBytes's bytes or AllocZero's
     /// allocation (gemma4_engine.cpp)
-    template <class Take> void row_buffers(int T, Take& take);
+    template <class Take> RowSizes row_buffers(int T, Take& take);
     void reset();   // a fresh sequence
     /// Layer li has cells of its own (not a shared layer's, which reads an earlier layer's)
     bool own_cells(size_t li) const { return m->layers[li].kv_layer == (int) li; }
