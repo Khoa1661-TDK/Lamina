@@ -14,8 +14,8 @@ concise command reference, and return here for defaults and trade-offs.
 - **Values:** use `--no-<name>` to disable a switch. Lists accept commas or JSON. Sizes are binary (`8G`, `700M`),
   and times include a unit (`55us`, `1.5ms`, `1s`). Command-line paths start at the current folder; config paths
   start beside the config, or at its `cwd`.
-- **Model names:** Flash-Next means Qwen3.8-Flash-Next, Qwen3.6 means Qwen3.6-35B-A3B, and Inkling 2 means Inkling 2
-  Mini. An option that names a model applies only to that model; unsupported options stop startup with an error.
+- **Model names:** Flash-Next means Qwen3.8-Flash-Next, Qwen3.6 means Qwen3.6-35B-A3B, Inkling 2 means Inkling 2
+  Mini, and Gemma 4 its 12B, 26B-A4B and 31B. An option that names a model applies only to that model; unsupported options stop startup with an error.
 - **Measurements:** results come from the development PC and vary with hardware. Benchmark your own setup before
   keeping a tuning change: `lamina bench -m MODEL.gguf` before and after.
 
@@ -67,10 +67,10 @@ concise command reference, and return here for defaults and trade-offs.
 | `--no-mmproj` | `vision` (`false`) | | No pictures. |
 | `--vision-gpu` | `vision.gpu` | on with `-m` | Run the image encoder on a GPU. `--no-vision-gpu` uses the CPU and is much slower. |
 | `--vision-cuda-device UUID` | `vision.cuda_device` | with `lend`, the engine's main GPU; else the card with the least VRAM that drives no display | The encoder's GPU (`nvidia-smi -L` lists the UUIDs). |
-| `--vision-lend` | `vision.lend` | on with `-m` | Release the encoder's VRAM between pictures and borrow engine VRAM when needed. `--no-vision-lend` keeps 0.7-1.2 GB allocated and starts each image slightly sooner. |
+| `--vision-lend` | `vision.lend` | on with `-m` (Gemma 4: off, its engine lends none) | Release the encoder's VRAM between pictures and borrow engine VRAM when needed. `--no-vision-lend` keeps 0.7-1.2 GB allocated and starts each image slightly sooner. |
 | `--vision-q8 mmq\|fp16` | `vision.q8` | `mmq` | Multiply a Q8_0 projector with quantized inputs (`mmq`) or FP16 inputs. FP16 is closer to the unquantized projector; answers measured the same. |
 | `--vision-threads N` | `vision.threads` | with `-m`: the logical cores | The encoder's threads on the CPU. |
-| `--vision-max-tokens N` | `vision.max_tokens` | projector's limit; most presets 1,024 | Maximum tokens per picture. Larger images are scaled down; more tokens preserve detail but take longer. |
+| `--vision-max-tokens N` | `vision.max_tokens` | projector's limit; most presets 1,024; Gemma 4: 280 | Maximum tokens per picture. Larger images are scaled down; more tokens preserve detail but take longer. |
 | `--vision-min-tokens N` | `vision.min_tokens` | the projector's own | A picture's tokens at least. |
 | `--vision-ffmpeg FILE` | `vision.ffmpeg` | the PATH's `ffmpeg` | Videos: the ffmpeg program (5.1 or newer) that reads their frames ([USING.md](USING.md#videos)). |
 | `--vision-ffprobe FILE` | `vision.ffprobe` | the `ffprobe` beside `--vision-ffmpeg`, else the PATH's | Videos: the ffprobe program that reads their frame count, rate and size. |
@@ -229,6 +229,7 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 | Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context auto`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 98304` |
 | Hy4-flash (`hy4-flash-q4_k_m`) | `--max-context 524288`, `--kv q8_0`, `--drafts-per-step 4`, `--spec-min-p 0.3` |
 | Inkling 2 (`inkling2-mini-ud-iq4_xs`) | none; the server finds its drafter (`--drafter`) |
+| Gemma 4 (`gemma4-qat`) | none; the server finds its drafter (`--drafter`) |
 
 ### GPUs
 
@@ -262,14 +263,14 @@ A card's settings, each optional:
 | `--head-split F` | Flash-Next | `auto` | Share of the output head run on the first tier. `auto` balances memory bandwidth; 0 keeps the full head on the main GPU. |
 | `--pcie-frac F` | Flash-Next | `auto` | Share of uncached experts read by the main GPU over PCIe instead of computed on the CPU. `auto` uses link speed; slow links stay on the CPU. |
 | `--pcie-mode kernel\|dma\|direct` | Flash-Next | `kernel`; `direct` on a GPU that shares the system's memory | How that share reaches the main GPU: a copy kernel in the window's graph, the copy engine, or the expert kernels reading the mapped RAM. |
-| `--pool-workers N` | every model (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--pool-workers N` | every model but Gemma 4 (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
 
 ### The context
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--max-context N\|auto` | every model (`--ctx` too on Qwen3.6 and Qwen3.8-27B) | engine-specific | Context length in tokens. `auto` chooses the trained limit or the longest that fits; an explicit value that cannot fit is refused. Requests longer than the configured context return an error. |
-| `--kv FORMAT` | every model | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0`. Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost. |
+| `--kv FORMAT` | every model but Gemma 4 (FP16) | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0`. Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost. |
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |
@@ -300,12 +301,12 @@ one the model itself picks.
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
-| `--drafter FILE` | Flash-Next, Inkling 2, Hy4-flash | a compatible file discovered beside the model; built-in MTP when present | External MTP, DSpark, DFly2 or DFlash2 drafter ([the README](../README.md#mtp)); Qwen4-35B-A3B takes RadixArk's DFlash2 drafter in its MTP block's place. Lamina discovers supported names beside the model and rejects a drafter for another model. Drafters improve generation at a VRAM cost; exact sizes and recommended files are in each model's setup guide. Qwen3.6 and Qwen3.8-27B use their built-in MTP blocks. Older aliases: `--mtp`, `--dspark`, `--dfly`. |
+| `--drafter FILE` | Flash-Next, Inkling 2, Hy4-flash, Gemma 4 | a compatible file discovered beside the model; built-in MTP when present | External MTP, DSpark, DFly2 or DFlash2 drafter, Gemma 4's MTP drafter ([the README](../README.md#mtp)); Qwen4-35B-A3B takes RadixArk's DFlash2 drafter in its MTP block's place. Lamina discovers supported names beside the model and rejects a drafter for another model. Drafters improve generation at a VRAM cost; exact sizes and recommended files are in each model's setup guide. Qwen3.6 and Qwen3.8-27B use their built-in MTP blocks. Older aliases: `--mtp`, `--dspark`, `--dfly`. |
 | `--spec T` | Flash-Next | 4; 6 with a DFlash2 drafter | Steps of up to T tokens, the last one and T-1 drafts (2-8). Every further token routes its own experts: with the MTP layer 5 and 6 were slower than 4; a DFlash2 drafter's deeper drafts paid for 6. |
-| `--spec-min-p P` | every model | 0.5; built-in MTP engines: 0 | Stop drafting when the drafts' joint probability falls below P; on Flash-Next's path, a draft's own. Lower values attempt more drafts; rejected drafts waste work. Some presets use 0.3. |
-| `--spec-lookup N` | every model | 16 | Draft up to seven tokens from an earlier matching passage of at least N tokens; 0 disables it. This is especially effective for edits and quoted text. |
+| `--spec-min-p P` | every model but Gemma 4 | 0.5; built-in MTP engines: 0 | Stop drafting when the drafts' joint probability falls below P; on Flash-Next's path, a draft's own. Lower values attempt more drafts; rejected drafts waste work. Some presets use 0.3. |
+| `--spec-lookup N` | every model but Gemma 4 | 16 | Draft up to seven tokens from an earlier matching passage of at least N tokens; 0 disables it. This is especially effective for edits and quoted text. |
 | `--mtp-window N` | Flash-Next | 32,768 | Context cells visible to the draft layer; 0 uses all. A smaller window saves VRAM but accepts fewer drafts after long prompts. |
-| `--drafts-per-step N` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | 0; Inkling 2: 7 | Maximum drafts per step: 0-7, or 0-5 for Hy4-flash with DFly2. More helps when drafts pass and costs time when they do not. |
+| `--drafts-per-step N` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4 | 0; Inkling 2: 7; Gemma 4: 3 | Maximum drafts per step: 0-7, or 0-5 for Hy4-flash with DFly2. More helps when drafts pass and costs time when they do not. |
 | `--draft-vocab N` | Qwen3.6, Qwen3.8-27B | full vocabulary | The draft head scores the first N token ids and the special tokens (turns, thinking and tool-call tags), and every token again while the text's last 32 hold one outside those (a text in another script: Korean has about half its tokens past 98,304). At 98,304 English, code and agent text draft as with the whole vocabulary at 40% of its reads: generation 4-10% faster. |
 | `--dspark-reach N` | Inkling 2 | 131,072; 32,768 with experts in RAM | Context cells kept for the drafter's non-windowed layer, at 4.5 KiB each. More cells improve drafts after long prompts and use more VRAM. |
 | `--no-mtp` | Hy4-flash, Flash-Next | off | Do not load the model's MTP block. Saves 3.6 GiB RAM on Hy4-flash or about 0.6 GiB VRAM on Qwen4; drafting then requires an external drafter. |
@@ -318,7 +319,7 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--prompt-cache N` | every model | 16 | Checkpoints kept per conversation so follow-up turns reuse the longest cached prefix. More checkpoints use RAM; 0 disables them. A 16-18K follow-up on Flash-Next started in 0.2 seconds instead of 6.9. |
-| `--prompt-cache-every N` | every model | 16384 (Hy4-flash: 8192) | The checkpoints' interval inside a long prompt, in whole chunks (Hy4-flash: at each multiple of N positions, inside a chunk). |
+| `--prompt-cache-every N` | every model | 16384 (Hy4-flash, Gemma 4: 8192) | The checkpoints' interval inside a long prompt, in whole chunks (Hy4-flash: at each multiple of N positions, inside a chunk; Gemma 4: at the end of the chunk past each multiple). |
 | `--conversation-cache-mib MIB` | every model | 16,384 | RAM for parked conversations, including K/V and checkpoints. Least recently used conversations leave first; 0 keeps none in RAM. |
 | `--conversation-cache-slots N` | every model | 0: as many as fit | Parked conversations at most. |
 | `--conversation-cache-min-tokens N` | every model | 1024 | A shorter conversation is not parked. |
@@ -412,7 +413,7 @@ automatically; direct values override the cards.
 | `--layer-split-clocks SPEC`, `--layer-split-reserve-mib N` | Inkling 2 | The `clocks=` and `reserve=` of the card with `layers=`. |
 | `--main-gpu-clocks SPEC` | Inkling 2 | The first card's `clocks=`. |
 | `--expert-gpu D` | Inkling 2 | The later card with `cache=`: the copy of the experts in RAM. |
-| `--expert-cache auto\|SIZE`, `--vram-reserve-mib N` | Inkling 2 | The first card's `cache=` and `reserve=` (on Flash-Next deprecated spellings, below). |
+| `--expert-cache auto\|SIZE`, `--vram-reserve-mib N` | Inkling 2; `--vram-reserve-mib` Gemma 4 too | The first card's `cache=` and `reserve=` (on Flash-Next deprecated spellings, below). |
 
 ### Deprecated spellings
 
@@ -452,13 +453,13 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--tail-role-token ID` | Flash-Next, Qwen3.6, Qwen3.8-27B | A turn of this role right before the last one stays out of its checkpoint (lamina sets it with `--effort-position end`; -1: off). |
 | `--expert-profile-save P`, `--expert-profile-save-every MIN` | Flash-Next, Hy4-flash, Inkling 2 | lamina's `expert_profile_save` and `expert_profile_save_every`. |
 | `--tokens LIST`, `--tokens-file PATH` | every model | Generate mode's prompt as token ids, comma-separated or from a file. |
-| `--max-new N` (`--n`) | every model (`--n` on Hy4-flash and Inkling 2) | Tokens to generate (Flash-Next 16, the others 64). |
+| `--max-new N` (`--n`) | every model (`--n` on Hy4-flash, Inkling 2 and Gemma 4) | Tokens to generate (Flash-Next 16, the others 64). |
 | `--stop-eos`, `--eos-ids LIST` | Flash-Next | Stop at an end-of-turn token (`--serve` always does), or at these. |
 | `--temperature F`, `--top-p F`, `--top-k N`, `--min-p F`, `--seed N` | Flash-Next, Inkling 2 | Generate mode's sampling (greedy by default). |
 | `--spec-follow PATH` | Flash-Next, Qwen3.6, Qwen3.8-27B | Emit this continuation (token ids) and keep the drafts that match it, so that settings and builds compare on one text. |
-| `--force IDS`, `--dump-full-logits F`, `--emb FILE` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | Run along these tokens, write every row's logits, take a picture's rows (parity runs against llama.cpp). |
+| `--force IDS`, `--dump-full-logits F`, `--emb FILE` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4 | Run along these tokens, write every row's logits, take a picture's rows (parity runs against llama.cpp). |
 | `--bench-pp N`, `--bench-tg N` | Qwen3.6, Qwen3.8-27B | A prompt of N tokens read and N tokens generated, timed. |
-| `--no-graph` (`--no-token-graph`) | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | Every kernel launched each step instead of the step's captured graph (slower). |
+| `--no-graph` (`--no-token-graph`) | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4 (`--no-graph`) | Every kernel launched each step instead of the step's captured graph (slower). |
 | `--expert-slots N` | Qwen3.6 | With experts in RAM: N experts a layer in VRAM. |
 | `--main-cells N` | Inkling 2 | The first card keeps N cells at most, so that cells reach the other cards at a short context. |
 | `--spec-split` | Flash-Next | A step's tokens in two groups, the GPU's work on one beside the CPU's on the other: the same output, ~7% slower. |

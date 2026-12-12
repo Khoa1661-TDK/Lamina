@@ -2,7 +2,7 @@
 
 What a PC needs: [the README](../README.md#requirements). This page covers the build from the source, a model file
 run with `lamina serve -m`, the release binaries, the config, the GPUs, the engine options worth knowing,
-Qwen3.6-35B-A3B and Qwen3.8-27B, and Inkling 2 Mini.
+Qwen3.6-35B-A3B and Qwen3.8-27B, Inkling 2 Mini, and Gemma 4.
 
 ## Building
 
@@ -93,8 +93,8 @@ The server builds a config for the file and says in its window what it took:
 - **The preset**, one of `examples/*.json`, built into the server and picked by the file's header: ISTA-DASLab's
   Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro-L) `ud-q4_k_xl`,
   Qwen4-35B-A3B's `qwen4-35b-a3b-ud-q4_k_xl`, Qwen3.6-35B-A3B's `qwen36-ud-q4_k_xl`, Qwen3.8-27B's
-  `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`. Its engine
-  options, sampling and port (8081 to 8087) are the config's; the model's name in the API is the file's, without the
+  `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
+  `gemma4-qat`. Its engine options, sampling and port (8081 to 8088) are the config's; the model's name in the API is the file's, without the
   shard number.
 - **The GPUs** ([below](#the-gpus)): the model on the card of the RTX 30 series or newer with the most VRAM that
   drives no display (the lower number on a tie), every other card an expert tier, as the preset's `"gpu"` (that card,
@@ -113,7 +113,7 @@ The server builds a config for the file and says in its window what it took:
   slots; Qwen3.6-35B-A3B and Qwen3.8-27B the buffers a prompt's experts are streamed through where the experts do not
   all fit the GPUs, else VRAM they leave free (a layer split keeps the encoder's ~1 GB free on the main GPU); Inkling
   2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where they are in
-  RAM. A picture
+  RAM; Gemma 4 none (the encoder keeps VRAM of its own: [below](#gemma-4)). A picture
   whose loan finds no memory is encoded on the CPU, on its logical cores (the log says so once). With batch slots
   (`--parallel`) the engine lends beside the requests that are generating, and after a prompt one of them is still
   reading. `--no-vision-lend`: the encoder keeps its VRAM (the
@@ -570,6 +570,40 @@ a config's `vision` section names it). Its processor does not resize: a picture 
 sides padded to whole patches, up to 4,096 tokens (the section's `max_tokens`; one past the limit is resized to fit):
 a 2,560 x 1,440 screenshot is 2,304 tokens, encoded in 0.5-0.6 s on an RTX 3090 (0.9 GB of VRAM while it works: the
 projector's F32 matrices are FP16 on the card).
+
+## Gemma 4
+
+The engine runs Google's Gemma 4 (GGUF architecture `gemma4`), its 12B, 26B-A4B and 31B, on a path of its own
+(`src/gemma4`): the engine switches to it from the model file's header. unsloth's QAT files run (UD-Q4_K_XL, Q4_0
+throughout: 6.2, 13.3 and 16.1 GiB); the kernels take the other quantizations' formats too, untested. The whole model
+runs on one GPU, the config's first card (a later card is left out, said). Five layers of six attend their last 1,024
+tokens and the sixth every token, so K and V are kept whole for the sixth alone: 16 KiB a token on the 12B, 20 on the
+26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the model, up to
+the trained 262,144 tokens (`--max-context N` sets fewer): on a 24 GB card the 12B and the 26B-A4B hold all of it,
+the 31B ~55,000; `lamina check` says how much fits.
+
+A prompt is read in chunks of 1,024 rows that grow to 4,096 where the card holds the whole context beside their
+buffers (the 12B and the 26B-A4B on a 24 GB card: a 78K-token prompt 9% and 27% faster; `--prefill N` fixes N), the
+matrix products on llama.cpp's MMQ (the int8 tensor cores), the attention on the FP16 tensor cores; the generation's attention reads the full layers' cells on the tensor
+cores too, split over chunks of cells (flash-decoding). Drafts come from the model's MTP drafter, unsloth's
+`mtp-*.gguf` beside the model (the smallest made for the model's width: Q4_0, ~0.25 GiB; `--drafter FILE` names
+another): it drafts from the model's own states, up to 3 tokens a step (`--drafts-per-step N`, 0-7; 3 was the
+fastest on each size), and a step's last token and drafts go through the model in one window, which keeps the drafts
+the model itself picks. The prompt cache keeps conversations as on the other paths, with a checkpoint (the window
+layers' last cells) at each 8,192 cells of a read ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)).
+
+Its chat form is its own: the server reads its thinking channel as reasoning and its calls (their arguments in
+Gemma's own notation) as tool calls, and writes its tool results. Thinking is on unless a request turns it off
+(`enable_thinking: false`, `reasoning_effort` none); the template has no levels of effort. The preset samples at
+temperature 1.0 over the 64 likeliest tokens, top-p 0.95 (the model card).
+
+Pictures: the repository's `mmproj-F16.gguf` beside the model (or its BF16 or F32 file; `-m` takes the smallest).
+The model's processor sizes a picture: 70 to 280 tokens of 48 x 48 px (the section's `max_tokens`: up to the 1,120 it
+was trained with; a picture's rows go in one prompt chunk, so more than the chunk's rows need `--prefill` as large),
+the picture resized to fit. Its rows see each other in the window layers, as llama.cpp runs them; the encoder's rows
+equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The engine
+lends the encoder no VRAM: the encoder keeps its own (~1.1 GiB), which on the main GPU leaves the 31B ~15,000 tokens
+less context (`--vision-cuda-device` puts it on another card). Videos are not read.
 
 ## Updating
 

@@ -4,7 +4,7 @@ The server, `lamina`, runs the engine in its own process and serves the OpenAI, 
 app. It starts with a model file, `lamina serve -m MODEL.gguf`, or a config, `lamina serve --config FILE`
 ([SETUP.md](SETUP.md#a-model-file)), and listens on this PC only, on the config's port (the presets': 8081 for
 ISTA-DASLab's Flash-Next files, 8082 for the family's others, 8083 for Qwen3.6-35B-A3B, 8084 for Qwen3.8-27B, 8085 for
-Qwen4-35B-A3B, 8086 for Hy4-flash, 8087 for Inkling 2 Mini). Ctrl+C in its window stops it; the engine saves what it
+Qwen4-35B-A3B, 8086 for Hy4-flash, 8087 for Inkling 2 Mini, 8088 for Gemma 4). Ctrl+C in its window stops it; the engine saves what it
 learned about the experts first. Every option, the server's and the engine's: [PARAMETERS.md](PARAMETERS.md).
 
 ## The web app
@@ -202,7 +202,7 @@ With an image projector beside the model (or a config's `vision` section), OpenA
 `image` blocks (base64 data, http(s) URLs or file paths: [Local files and private
 addresses](#local-files-and-private-addresses)) go through the server's image encoder and reach the model as up
 to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40 px
-patch, up to 4,096). JPEG, PNG, BMP, GIF and WebP (libwebp's decoder, built in) are read as they are, an animated
+patch, up to 4,096; Gemma 4's 70 to 280 tokens, as its processor sizes them: [SETUP.md](SETUP.md#gemma-4)). JPEG, PNG, BMP, GIF and WebP (libwebp's decoder, built in) are read as they are, an animated
 GIF's, PNG's or WebP's first frame. TIFF, AVIF, HEIF and other formats are converted first: under Windows by its own
 decoders, and where those do not read one (and on other systems) by ffmpeg, the one that reads videos
 ([Videos](#videos)); a HEIF's or AVIF's grid of tiles (as phones' HEIF photos are) needs ffmpeg 8.1 or newer, which
@@ -248,7 +248,7 @@ files that are not the cache's own are neither counted nor removed.
 ## Videos
 
 Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash read videos through the same projector and encoder
-(Inkling 2 Mini's takes none): an OpenAI-style `video_url` part (vLLM's form), llama.cpp's `input_video` part
+(Inkling 2 Mini's and Gemma 4's take none): an OpenAI-style `video_url` part (vLLM's form), llama.cpp's `input_video` part
 (`{"data": ...}` or `{"url": ...}`), a Responses API `input_video` part (its `video_url`) or a `video` block shaped as
 an Anthropic `image` block, each a data: URL, an http(s) URL (up to 1 GiB) or a file path (a network share's too, as
 a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any format they read): on the PATH, or

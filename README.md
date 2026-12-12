@@ -9,6 +9,9 @@ Supported models:
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (unsloth)
 - [Hy4-flash](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (AngelSlim)
 - [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (unsloth)
+- Gemma 4 [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF),
+  [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and
+  [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth's QAT files)
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -26,6 +29,7 @@ Support for other quants may be added upon request.
   | Qwen3.6-35B-A3B, [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) | ~22 GB on one GPU, ~2 GB split over GPUs that hold it |
   | Qwen3.8-27B, [unsloth's UD-Q6_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | ~2 GB |
   | Inkling 2 Mini, [unsloth's UD-IQ4_XS](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | ~1 GB (the model in ~16 GB of VRAM); ~14 GB on a smaller card |
+  | Gemma 4 12B, 26B-A4B and 31B, unsloth's QAT UD-Q4_K_XL ([12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF), [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF), [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF)) | ~0.3 GB (the model in VRAM); the prompt cache's checkpoints, ~4 GB after a 20K-token prompt on the 31B |
 
 - **An SSD**.
 - **A 64-bit x86 CPU with AVX2**. 64-bit Arm support is built but not tested with a GPU. The CPU computes the experts no GPU holds, so its cores and the RAM's bandwidth set much of the speed.
@@ -49,6 +53,10 @@ Load with `--drafter <file>` or the configuration line:
 `"--drafter", "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"`
 
 For Flash-Next, `--drafter` does not accept other MTP formats.
+
+Gemma 4 drafts with its MTP drafter, the `mtp-*.gguf` in unsloth's QAT repositories (Q4_0 or Q8_0): `lamina` takes
+the smallest beside the model made for it by itself (`--drafter <file>` names another, `--drafts-per-step 0` runs
+without).
 
 Qwen4-35B-A3B drafts with its file's MTP block. RadixArk's DFlash2 drafter, `dflash-Qwen4-35B-A3B-Q8_0.gguf` in
 [unsloth's repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), can take its place (`--drafter <file>`): up
@@ -93,7 +101,7 @@ To enable, add this key to the model's config or use `--chat-template-file` on t
 ## Documentation
 
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
-  Qwen3.6 and Qwen3.8-27B.
+  Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
 - [docs/PARAMETERS.md](docs/PARAMETERS.md): every option of the server and the engine, its default and what it
   trades.
