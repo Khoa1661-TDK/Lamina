@@ -18,8 +18,8 @@ using lamina::kernels::warp_sum;
 
 constexpr int kThreads = 256;       // an element-wise kernel's block
 constexpr int kRowThreads = 1024;   // a row kernel's block (a row a block: a window's few rows read at once)
-constexpr int kMaxExperts = 256;    // the router's experts at most
-constexpr int kMaxPicks = 16;       // its picks at most
+using lamina::gemma4::sizes::kMaxExperts;
+using lamina::gemma4::sizes::kMaxPicks;
 
 /// Sum over the block (blockDim.x a multiple of 32, up to 1024): every thread gets it
 __device__ __forceinline__ float block_sum(float v) {

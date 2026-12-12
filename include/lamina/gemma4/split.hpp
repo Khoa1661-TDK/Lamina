@@ -4,7 +4,7 @@
 #pragma once
 
 #include "lamina/gemma4/geometry.hpp"
-#include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/gemma4/kernel_sizes.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -19,7 +19,7 @@ inline constexpr int64_t kPlanCells = 32768;   ///< the context a split's plan k
 inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < g.n_layers; }
 
 /// A window layer's cells: its window and a decode or verify forward's rows past it
-inline int64_t ring_cells(const Geometry& g) { return g.n_swa + lamina::kernels::kMmvqMaxCols; }
+inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT; }
 
 /// Layer l's own K and V in FP16: a cell's (a full layer's) or its ring's (a window layer's); none where it reads
 /// another layer's cells

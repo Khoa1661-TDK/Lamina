@@ -464,6 +464,8 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(hy4_file_check_test PRIVATE lamina_engine)
   add_executable(inkling2_file_check_test tests/core/inkling2_file_check_test.cpp)
   target_link_libraries(inkling2_file_check_test PRIVATE lamina_engine)
+  add_executable(gemma4_file_check_test tests/core/gemma4_file_check_test.cpp)
+  target_link_libraries(gemma4_file_check_test PRIVATE lamina_engine)
   # the draft layer's dense tensors against what the drafter reads: names, kinds and shapes (CPU only)
   add_executable(mtp_tensors_test tests/core/mtp_tensors_test.cpp)
   target_link_libraries(mtp_tensors_test PRIVATE lamina_engine)
@@ -508,6 +510,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME control_vector_test COMMAND control_vector_test)
     add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
     add_test(NAME inkling2_file_check_test COMMAND inkling2_file_check_test)
+    add_test(NAME gemma4_file_check_test COMMAND gemma4_file_check_test)
     add_test(NAME mtp_tensors_test COMMAND mtp_tensors_test)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
@@ -1390,7 +1393,7 @@ if(LAMINA_BUILD_TESTS)
  qwen_form_test gemma4_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
-             control_vector_test hy4_file_check_test inkling2_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
+             control_vector_test hy4_file_check_test inkling2_file_check_test gemma4_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test

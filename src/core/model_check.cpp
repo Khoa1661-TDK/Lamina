@@ -18,6 +18,7 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/gemma4/geometry.hpp"
+#include "lamina/gemma4/kernel_limits.hpp"
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/inkling2/geometry.hpp"
@@ -502,11 +503,13 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     return {};
 }
 
+namespace {
+/// Whether Gemma 4's path multiplies by a dense matrix of `type`: the native MMVQ's formats (q8_1 activations), F16
+/// and BF16 (float activations)
 bool gemma4_matrix_type(int type) {
     return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16;
 }
 
-namespace {
 /// Gemma 4's dense matrices (gemma4_matrix_type)
 std::string gemma4_matrix_problem(const std::string& name, const TensorInfo& t) {
     return gemma4_matrix_type((int) t.type) ? std::string()
@@ -518,6 +521,7 @@ std::string gemma4_file_problem(const GgufModel& m) {
     gemma4::Geometry g;
     if (std::string e = gemma4::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = gemma4::check_layout(m, g); !e.empty()) return e;
+    if (std::string e = gemma4::kernel_limits(g); !e.empty()) return e;
     // each tensor as load() reads it (gemma4_load.cpp): floats, the native MMVQ's matrices, the embedding's rows (the
     // head's too), the experts' blobs
     FirstProblem fp(m);
@@ -576,6 +580,23 @@ std::string gemma4_file_problem(const GgufModel& m) {
                    " down rows, which the expert kernels do not read at this geometry";
     }
     return fp.ok() ? std::string() : fp.problem();
+}
+
+std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g) {
+    gemma4::DraftGeometry dg;
+    if (std::string e = gemma4::read_draft_geometry(d.meta(), dg); !e.empty()) return e;
+    std::string e = gemma4::draft_fits(dg, g);
+    if (e.empty()) e = gemma4::head_limits(dg);
+    if (!e.empty()) return d.meta().path() + ": " + e;
+    // each matrix as load_drafter reads it (gemma4_load.cpp)
+    FirstProblem fp(d);
+    auto mat = [&](const std::string& name) { fp.need(name, gemma4_matrix_problem); };
+    for (const char* n : {"nextn.pre_projection.weight", "nextn.post_projection.weight", "token_embd.weight"}) mat(n);
+    for (int64_t l = 0; l < dg.n_layers && fp.ok(); ++l)
+        for (const char* n :
+             {"attn_q.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
+            mat(block_name(l, n));
+    return fp.ok() ? std::string() : d.meta().path() + ": " + fp.problem();
 }
 
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o) {

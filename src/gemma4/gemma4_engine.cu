@@ -18,6 +18,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 namespace lamina::gemma4 {
 namespace {
@@ -30,6 +31,14 @@ using g4k::kThreads;
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
 g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring}; }
+
+/// f(std::integral_constant<int, HD>) at a layer's head width HD (kernel_limits refuses others)
+template <class F> void at_width(int hd, F&& f) {
+    if (hd == sizes::kHeadWide) f(std::integral_constant<int, sizes::kHeadWide>{});
+    else f(std::integral_constant<int, sizes::kHeadNarrow>{});
+}
+
+static_assert(sizes::kWindowPicks == K::kGroupRankEntries, "a window's picks: group_rank's block");
 
 constexpr int kMostDevices = 64;   // the devices a kernel's per-device setup tells apart
 
@@ -94,7 +103,7 @@ template <int HD>
 void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window,
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
     const int G = H / HKV, chunk = window > 0 ? kSwaChunkCells : kChunkCells;
-    if constexpr (HD == 512) {
+    if constexpr (HD == sizes::kHeadWide) {
         if (T * G <= 16) dec_launch<HD, 1>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
         else if (T * G <= 32) dec_launch<HD, 2>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
         else dec_launch<HD, 4>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
@@ -237,8 +246,9 @@ void Engine::attention(const Layer& L, int li, int T) {
     if (prompt) {
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
         const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + tmax : nullptr;
-        if (L.hd == 512) fa_launch<512>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
-        else fa_launch<256>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
+        at_width(L.hd, [&](auto hd) {
+            fa_launch<decltype(hd)::value>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
+        });
         if (apart && L.last_on_cells) {   // the chunk's last rows into the ring
             const int n = std::min(T, c.ring);
             g4fa::k_ring_put<<<dim3((unsigned) n, (unsigned) L.n_kv), L.hd / 8, 0, st>>>(sk, sv, c.k, c.v, T, n, L.n_kv,
@@ -246,9 +256,10 @@ void Engine::attention(const Layer& L, int li, int T) {
         }
     } else {
         const int n_chunk = L.full ? chunks_full : chunks_swa;
-        if (L.hd == 512)
-            attn_launch<512>(qr, cells_of(c), pos0, T, L.n_head, L.n_kv, window, n_chunk, pacc, pm, pl, att, st);
-        else attn_launch<256>(qr, cells_of(c), pos0, T, L.n_head, L.n_kv, window, n_chunk, pacc, pm, pl, att, st);
+        at_width(L.hd, [&](auto hd) {
+            attn_launch<decltype(hd)::value>(qr, cells_of(c), pos0, T, L.n_head, L.n_kv, window, n_chunk, pacc, pm, pl,
+                                             att, st);
+        });
     }
     quant(att, L.n_head * L.hd, T);
     mm(L.wo, o, T);
@@ -511,9 +522,10 @@ void Engine::draft_step() {
                                                                   L.n_rot, L.theta_scale, L.rope_ff, d_pos, dg.eps);
         // its cells: the model's up to the position before (d_pos[1]), a window layer's the window's others
         const int window = L.full ? 0 : (int) dg.n_swa - 1, n_chunk = L.full ? chunks_full : chunks_swa;
-        if (L.hd == 512)
-            attn_launch<512>(qr, cells_of(c), d_pos + 1, 1, L.n_head, L.n_kv, window, n_chunk, pacc, pm, pl, att, st);
-        else attn_launch<256>(qr, cells_of(c), d_pos + 1, 1, L.n_head, L.n_kv, window, n_chunk, pacc, pm, pl, att, st);
+        at_width(L.hd, [&](auto hd) {
+            attn_launch<decltype(hd)::value>(qr, cells_of(c), d_pos + 1, 1, L.n_head, L.n_kv, window, n_chunk, pacc, pm,
+                                             pl, att, st);
+        });
         quant(att, L.n_head * L.hd, 1);
         mm(L.wo, o, 1);
         g4k::k_post_attn<<<1, kRowThreads, 0, st>>>(d_x, o, L.post_attn, L.ffn_norm, h, nullptr, nullptr, nullptr,

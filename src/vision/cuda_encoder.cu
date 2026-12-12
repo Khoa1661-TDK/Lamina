@@ -126,8 +126,9 @@ __device__ __forceinline__ double block_sum(double v, double* part) {
     return s;
 }
 
-constexpr int kNormThreads = 128;      // k_norm's block: its partial sums a warp each
-constexpr int kSoftmaxThreads = 256;   // k_softmax_rows' block
+constexpr int kNormThreads = 128;        // k_norm's block: its partial sums a warp each
+constexpr int kMaxBlockThreads = 1024;   // a block's threads at most
+constexpr int kSoftmaxThreads = 256;     // k_softmax_rows' block
 
 /// LayerNorm as ggml_norm computes it (the mean and the variance in double), times w, plus b: grid (rows), block
 /// kNormThreads.
@@ -802,6 +803,9 @@ private:
         if (vit && (D > kHeadPad || D % 4 != 0 || D / 4 > kRopeFreqs || E != proj_.n_head * D))
             throw std::runtime_error("its heads are not of a width this encoder's attention kernel takes (up to 80 "
                                      "values, in fours)");
+        if (vit && proj_.n_head * 32 > kMaxBlockThreads)   // (k_qkv_g4: a warp a head)
+            throw std::runtime_error("its tower has " + std::to_string(proj_.n_head) + " heads; this encoder takes " +
+                                     std::to_string(kMaxBlockThreads / 32) + " at most");
         if (measuring_) {
             patch_ = mat_f32_place(E, in);
         } else {

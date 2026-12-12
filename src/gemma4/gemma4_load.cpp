@@ -319,11 +319,8 @@ bool load_drafter(const std::string& path, Model& m, std::string& err) {
     auto file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *file;
     Drafter& d = m.drafter;
-    if (err = read_draft_geometry(gm.meta(), d.g); !err.empty()) return false;
-    if (err = draft_fits(d.g, m.g); !err.empty()) {
-        err = path + ": " + err;
-        return false;
-    }
+    if (err = lamina::core::gemma4_drafter_problem(gm, m.g); !err.empty()) return false;
+    read_draft_geometry(gm.meta(), d.g);   // (its problems said above)
     std::vector<TensorWant> want = draft_tensors(d.g);
     if (err = check_tensor_table(gm, want, "Gemma 4's drafter", true); !err.empty()) return false;
     Loader L(gm, m.weights);
@@ -331,11 +328,6 @@ bool load_drafter(const std::string& path, Model& m, std::string& err) {
     d.post = L.mat("nextn.post_projection.weight");
     d.head = L.mat("token_embd.weight");
     d.out_norm = L.vec("output_norm.weight");
-    for (const Mat* w : {&d.pre, &d.post, &d.head})
-        if (!lamina::core::gemma4_matrix_type(w->type)) {
-            err = path + ": a matrix of type " + std::to_string(w->type) + ", which Gemma 4's products do not take";
-            return false;
-        }
     d.layers.resize((size_t) d.g.n_layers);
     for (int64_t l = 0; l < d.g.n_layers; ++l) {
         Layer& y = d.layers[(size_t) l];

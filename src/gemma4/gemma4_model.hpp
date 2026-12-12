@@ -9,6 +9,7 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/gemma4/geometry.hpp"
+#include "lamina/gemma4/kernel_sizes.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
@@ -22,7 +23,7 @@ namespace lamina::gemma4 {
 namespace K = lamina::kernels;
 using lamina::core::Mat;
 
-constexpr int kMaxT = K::kMmvqMaxCols;   // rows a decode or verify forward takes at most
+using sizes::kMaxT;
 
 /// A layer's weights: the model's, or the drafter's (no K/V projections: it reads the model's cells)
 struct Layer {

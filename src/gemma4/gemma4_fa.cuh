@@ -25,16 +25,16 @@ namespace fa64 = lamina::kernels::fa64;
 
 constexpr int kBc = 32;          // cells a tile
 constexpr int kSRow = kBc + 8;   // a row's floats in the halves' scores: a half-warp's four rows on distinct banks
-constexpr int kWarps = 8;        // warps a block
-constexpr int kThreads = 32 * kWarps;   // threads a block
-constexpr int kDW = 256;                // a warp's dims of its rows
-constexpr int kQSteps = kDW / 16;       // the scores' k steps a warp takes
-constexpr int kOTiles = kDW / 8;        // a warp's 8-dim output tiles
+constexpr int kWarps = lamina::gemma4::sizes::kFaWarps;   // warps a block
+constexpr int kThreads = 32 * kWarps;                     // threads a block
+constexpr int kDW = lamina::gemma4::sizes::kFaWarpDims;   // a warp's dims of its rows
+constexpr int kQSteps = kDW / 16;                         // the scores' k steps a warp takes
+constexpr int kOTiles = kDW / 8;                          // a warp's 8-dim output tiles
 constexpr float kLog2e = 1.4426950408889634f;
 
 /// warps an m-tile (a 512-wide head's halves), query rows a block
 template <int HD> __host__ __device__ constexpr int halves() { return HD / kDW; }
-template <int HD> __host__ __device__ constexpr int rows() { return kWarps / halves<HD>() * 16; }
+template <int HD> __host__ __device__ constexpr int rows() { return lamina::gemma4::sizes::fa_rows(HD); }
 
 template <int HD> struct Smem {
     __half k[kBc * HD];

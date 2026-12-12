@@ -60,7 +60,7 @@ int main() {
     g.dim_full = 256;
     g.dim_swa = 128;
     g.n_swa = 512;
-    const int64_t ring = 512 + lamina::kernels::kMmvqMaxCols;
+    const int64_t ring = 512 + lamina::gemma4::sizes::kMaxT;
     check(lamina::gemma4::ring_cells(g) == ring, "a window layer's ring: its window and a window's rows");
     check(lamina::gemma4::cell_bytes(g, 2) == 2 * 2 * 256 * 2 &&
               lamina::gemma4::cell_bytes(g, 0) == 2 * 2 * 128 * 2 * ring,
