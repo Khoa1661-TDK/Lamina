@@ -17,7 +17,10 @@ struct gguf_context;
 
 namespace lamina::vision {
 
-enum class ProjectorKind { qwen3vl, hy4, inkling2v };
+enum class ProjectorKind { qwen3vl, hy4, inkling2v, gemma4v, gemma4uv };
+
+/// Gemma 4's tokens a picture: the processor's default (max_soft_tokens) and least
+inline constexpr int kGemma4Tokens = 280, kGemma4MinTokens = 70;
 
 /// What a projector's header says, and how its pictures are sized.
 struct ProjectorParams {
@@ -35,7 +38,9 @@ struct ProjectorParams {
     /// merged patches (planes_padded)
     bool pad_to_align = false;
     /// its tower's rotary positions: the base of the two dimensions' angles (mtmd's; no projector file names one)
-    static constexpr float rope_theta = 10000.0f;
+    float rope_theta = 10000.0f;
+
+    bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
 
     /// a head's values
     int d_head() const { return n_embd_head > 0 ? n_embd_head : n_embd / n_head; }

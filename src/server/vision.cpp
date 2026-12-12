@@ -34,6 +34,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -381,8 +382,17 @@ std::string projector_type(const std::string& mmproj) {
     return "";
 }
 
+std::string projector_types_text() {
+    std::string out;
+    const size_t n = std::size(kProjectorTypes);
+    for (size_t i = 0; i < n; ++i) out += (i == 0 ? "" : i + 1 == n ? " and " : ", ") + std::string(kProjectorTypes[i]);
+    return out;
+}
+
 bool projector_type_read(const std::string& type) {
-    return type == "qwen3vl_merger" || type == "hy_v4_flash" || type == "inkling2v";
+    for (const char* t : kProjectorTypes)
+        if (type == t) return true;
+    return false;
 }
 
 std::string projector_refusal(const std::string& mmproj) {
@@ -439,7 +449,7 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 }
 /// a projector whose encoder takes videos (Qwen's and Hy4-flash's; ffmpeg's programs read them)
 bool takes_video(const vision::ProjectorParams& proj) {
-    return proj.kind != vision::ProjectorKind::inkling2v && proj.patch_size > 0;
+    return proj.kind != vision::ProjectorKind::inkling2v && !proj.gemma4() && proj.patch_size > 0;
 }
 }   // namespace
 #else

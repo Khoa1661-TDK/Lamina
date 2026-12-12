@@ -277,7 +277,7 @@ std::string projector_check(const std::string& path, int64_t* width) {
         if (width != nullptr) *width = meta_int(g, "clip.vision.projection_dim");
         if (const std::string type = projector_type(path); !projector_type_read(type))
             return (type.empty() ? std::string("it names no type") : "its type is " + type) +
-                   ", and the image encoder reads qwen3vl_merger, hy_v4_flash and inkling2v";
+                   ", and the image encoder reads " + projector_types_text();
         return projector_refusal(path);   // (the encoder's own: its tower, the tensors it reads)
     } catch (const std::exception& e) {
         return e.what();
