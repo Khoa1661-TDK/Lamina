@@ -1084,35 +1084,8 @@ bool is_iq(int t) {
 bool iq_supported(int t) noexcept { return is_iq(t); }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
-    switch (t) {
-        case GgmlType::IQ2_XXS: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case GgmlType::IQ2_XS: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case GgmlType::IQ3_XXS: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case GgmlType::IQ4_NL: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case GgmlType::IQ3_S: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case GgmlType::IQ2_S: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case GgmlType::IQ1_M: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case GgmlType::IQ4_XS: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case GgmlType::Q3_K: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case GgmlType::Q2_0: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case GgmlType::Q4_K: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case GgmlType::Q5_K: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case GgmlType::Q6_K: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case GgmlType::IQ1_S: return (size_t) (n / 256) * sizeof(block_iq1_s);
-        case GgmlType::Q4_0: return (size_t) (n / 32) * sizeof(block_q4_0);
-        case GgmlType::Q4_1: return (size_t) (n / 32) * sizeof(block_q4_1);
-        case GgmlType::Q2_K: return (size_t) (n / 256) * sizeof(block_q2_K);
-        case GgmlType::Q5_0: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case GgmlType::Q5_1: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case GgmlType::Q8_0: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case GgmlType::BF16: return (size_t) n * 2;
-        case GgmlType::MXFP4: return (size_t) (n / 32) * sizeof(block_mxfp4);
-        case GgmlType::NVFP4: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case GgmlType::TQP5: return (size_t) (n / 128) * sizeof(block_tqp5);
-        case GgmlType::TQP6: return (size_t) (n / 128) * sizeof(block_tqp6);
-        case GgmlType::TQP7: return (size_t) (n / 128) * sizeof(block_tqp7);
-        default: return 0;
-    }
+    int elems = 0, bytes = 0;
+    return is_iq(t) && lamina::block_geometry((uint32_t) t, elems, bytes) ? (size_t) (n / elems) * (size_t) bytes : 0;
 }
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
