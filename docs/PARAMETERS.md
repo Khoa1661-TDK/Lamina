@@ -237,8 +237,8 @@ Repeat `--gpu CARD[,key=value...]` in role order. CARD may be a unique name, UUI
 index, or `auto`. A config uses the same order in `"gpu"`. With no explicit card, Lamina prefers a recent GPU that
 does not drive a display, then the one with the most VRAM.
 
-The first card runs the model. Later cards are Flash-Next or Hy4-flash expert tiers, Qwen3.6/Qwen3.8 layer-split
-cards, or Inkling 2 cell, layer or expert-cache cards. `lamina check` shows each role before anything loads.
+The first card runs the model. Later cards are Flash-Next or Hy4-flash expert tiers, Qwen3.6/Qwen3.8 or Gemma 4
+layer-split cards, or Inkling 2 cell, layer or expert-cache cards. `lamina check` shows each role before anything loads.
 
 A card's settings, each optional:
 
@@ -377,7 +377,7 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
-| `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2 | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6 and Qwen3.8-27B use layer counts in GPU order, such as `26,38`. Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
+| `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2, Gemma 4 | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6, Qwen3.8-27B and Gemma 4 use layer counts in GPU order, such as `26,38` (Gemma 4: its last card takes the layers whose cells the drafter reads; E2B and E4B stay on one card). Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
 | `--batch-mtp` | Qwen3.6, Qwen3.8-27B | off | With batch slots (`--parallel`) and `--drafts-per-step`: each session's step verifies its drafts too. |
 
 ### Hy4-flash
@@ -405,8 +405,8 @@ automatically; direct values override the cards.
 
 | Option | Models | What it is |
 | --- | --- | --- |
-| `--stage-gpus LIST` | Qwen3.6, Qwen3.8-27B | The layer split's GPUs, the cards in their order. |
-| `--stage-reserve-mib R[,R]` | Qwen3.6, Qwen3.8-27B | Those cards' `reserve=` in MiB, the first card's first (`-`: by the card's use). |
+| `--stage-gpus LIST` | Qwen3.6, Qwen3.8-27B, Gemma 4 | The layer split's GPUs, the cards in their order. |
+| `--stage-reserve-mib R[,R]` | Qwen3.6, Qwen3.8-27B, Gemma 4 | Those cards' `reserve=` in MiB, the first card's first (`-`: by the card's use). |
 | `--tier-gpus LIST` | Hy4-flash | The expert tiers' GPUs, the cards after the first (on Flash-Next a deprecated spelling, below). |
 | `--cell-gpus LIST` | Inkling 2 | The cards that hold the context's cells. |
 | `--cell-gpu-clocks SPEC[,SPEC]`, `--cell-gpu-reserve-mib R[,R]` | Inkling 2 | Their `clocks=` (0: none) and `reserve=` in MiB (`-`: by the card's use). |

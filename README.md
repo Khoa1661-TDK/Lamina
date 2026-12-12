@@ -13,7 +13,8 @@ Supported models:
   [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF),
   [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF),
   [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and
-  [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth's QAT files)
+  [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth's QAT files; the 12B's, 26B-A4B's and 31B's
+  other quants too, from Q2_K to BF16, over several GPUs where one does not hold them)
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 

@@ -1,13 +1,18 @@
-// src/gemma4/gemma4_load.cpp - Gemma 4's model and drafter read from their files (gemma4_model.hpp): every matrix on
-// the main GPU in its GGUF blocks, the norms as floats, the 26B-A4B's experts as native blobs; E2B's and E4B's
-// per-layer inputs' table in pinned RAM.
+// src/gemma4/gemma4_load.cpp - Gemma 4's model and drafter read from their files (gemma4_model.hpp): the layer split's
+// plan, every matrix in VRAM in its GGUF blocks (a layer's on its stage's GPU), the norms as floats, the 26B-A4B's
+// experts as native blobs; E2B's and E4B's per-layer inputs' table in pinned RAM.
+#include "gemma4_engine.hpp"
 #include "gemma4_model.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/device_memory.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/gemma4/split.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
@@ -17,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -28,16 +34,22 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+int current_device() {
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    return dev;
+}
+
 /// The shared loader with this path's matrices: a tensor's GGUF blocks on the current device (with the arena's zeroed
-/// tail), their uploads queued for the load's end
+/// tail), their uploads queued for the load's end, a list a device
 struct Loader : lamina::core::GgufLoader {
-    std::vector<lamina::core::Upload> jobs;
+    std::map<int, std::vector<lamina::core::Upload>> jobs;
     uint64_t bytes = 0;
     using GgufLoader::GgufLoader;
     Mat mat(const std::string& name) {
         const lamina::TensorInfo* t = nullptr;
         Mat w;
-        w.d = device_room(name, jobs, &t);
+        w.d = device_room(name, jobs[current_device()], &t);
         w.type = (int) t->type;
         w.n_in = (int) t->shape[0];
         w.n_out = (int) t->shape[1];
@@ -54,9 +66,15 @@ struct Loader : lamina::core::GgufLoader {
         const std::vector<float> v = floats(name);
         return v.empty() ? 1.f : v[0];
     }
-    bool send(std::string& err) {
-        const bool ok = lamina::core::upload_parallel(jobs, "Gemma 4's weights", err);
+    bool send(std::string& err) {   // (each device's from it, the current one current again after)
+        const int here = current_device();
+        bool ok = true;
+        for (auto& [dev, list] : jobs) {
+            CK(cudaSetDevice(dev));
+            ok = ok && lamina::core::upload_parallel(list, "Gemma 4's weights", err);
+        }
         jobs.clear();
+        CK(cudaSetDevice(here));
         return ok;
     }
 };
@@ -136,6 +154,92 @@ bool ple_table(Loader& L, Model& m) {
     return true;
 }
 
+constexpr int64_t kPlanCells = 32768;   // the context a split's plan keeps room for where --max-context names none
+
+/// The layer split (m.stage_dev, m.stage_end) by `where`: its layer counts, else the fewest of its GPUs that hold the
+/// model, each its share by its room (split_stages): its free VRAM less its reserve and the engine's buffers there
+/// (Engine::card_bytes at a prompt chunk of where.chunk rows and where.ctx cells, kPlanCells where it names none), a
+/// layer's weights and its cells, the last GPU the embedding and the drafter too.  E2B and E4B stay on one GPU (their
+/// per-layer inputs and shared cells cross every layer).
+bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, uint64_t draft_bytes,
+                 std::string& err) {
+    const Geometry& g = m.g;
+    const int nl = (int) g.n_layers;
+    const std::vector<int> devs = where.devs.empty() ? std::vector<int>{current_device()} : where.devs;
+    const bool one_only = g.n_ple > 0 || g.n_kv_layers < g.n_layers;
+    if (one_only && !where.split.empty()) {
+        err = "--layer-split: Gemma 4 E2B's and E4B's layers stay on one GPU";
+        return false;
+    }
+    m.stage_dev = {devs[0]};
+    m.stage_end = {nl};
+    if (devs.size() == 1 || one_only) return true;
+    // the drafter reads the last window and full layers' cells: the last GPU takes them
+    const int last_from = draft_bytes > 0 ? (int) std::min(g.last_full(), g.last_swa()) : nl - 1;
+    std::vector<int> ends;
+    if (!where.split.empty()) {
+        if (where.split.size() != devs.size()) {
+            err = "--layer-split takes a layer count for every GPU (" + std::to_string(devs.size()) + ")";
+            return false;
+        }
+        int end = 0;
+        for (const int c : where.split) {
+            if (c < 1) {
+                err = "--layer-split: every GPU takes at least one layer";
+                return false;
+            }
+            ends.push_back(end += c);
+        }
+        if (end != nl || ends.size() < 2 || ends[ends.size() - 2] > last_from) {
+            err = end != nl ? "--layer-split: the counts add up to " + std::to_string(end) + " layers, the model has " +
+                                  std::to_string(nl)
+                            : "--layer-split: the last GPU takes the layers from " + std::to_string(last_from) +
+                                  " on (the drafter reads their cells)";
+            return false;
+        }
+    } else {
+        const int64_t cells = where.ctx > 0 ? where.ctx : std::min<int64_t>(g.n_ctx, kPlanCells);
+        const int64_t ring = g.n_swa + kMaxT;
+        std::vector<uint64_t> cost((size_t) nl, 0);
+        uint64_t last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * 4;   // (the logits too)
+        bool floats = false, bf16_experts = false;
+        for (size_t si = 0; si < gm.size(); ++si)
+            for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
+                const uint64_t b = lamina::tensor_payload_bytes(t);
+                const bool f16 = t.type == lamina::GgmlType::F16 || t.type == lamina::GgmlType::BF16,
+                           exps = t.name.find("_exps") != std::string::npos;
+                floats = floats || (f16 && t.shape.size() == 2 && !exps);
+                bf16_experts = bf16_experts || (f16 && exps);
+                if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < nl) cost[(size_t) l] += b;
+                else last += b;
+            }
+        for (int l = 0; l < nl; ++l)
+            cost[(size_t) l] += 2ull * g.kv_width(l) * sizeof(__half) * (uint64_t) (g.full(l) ? cells : ring);
+        std::vector<uint64_t> room;
+        for (size_t i = 0; i < devs.size(); ++i) {
+            CK(cudaSetDevice(devs[i]));
+            size_t fr = 0, tot = 0;
+            CK(lamina::core::device_mem_info(&fr, &tot));
+            const uint64_t keep =
+                (i < where.reserve.size() ? where.reserve[i] : lamina::core::gpu_default_reserve(devs[i])) +
+                Engine::card_bytes(m, std::max(kMaxT, where.chunk), cells, floats, bf16_experts);
+            room.push_back(fr > keep ? fr - keep : 0);
+        }
+        CK(cudaSetDevice(devs[0]));
+        ends = split_stages(cost, room, last, last_from);
+        if (ends.empty()) {
+            err = "the GPUs do not hold the model at a context of " + std::to_string(cells) +
+                  " cells: --max-context sets a shorter one, --layer-split the layers each takes, or another GPU";
+            return false;
+        }
+    }
+    m.stage_dev.assign(devs.begin(), devs.begin() + (std::ptrdiff_t) ends.size());
+    m.stage_end = ends;
+    for (size_t i = ends.size(); i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);   // (the plan's query)
+    CK(cudaSetDevice(devs[0]));
+    return true;
+}
+
 /// The tokens an answer ends with: the file's end ids, <eos>, <turn|>, and <|tool_response> (a turn that calls a tool
 /// ends there, the tool's answer coming in its place)
 std::vector<int32_t> end_ids(const lamina::GgufFile& f) {
@@ -148,42 +252,54 @@ std::vector<int32_t> end_ids(const lamina::GgufFile& f) {
 
 }   // namespace
 
-bool load(const std::string& path, Model& m, std::string& err) {
+bool load(const std::string& path, Model& m, const Placement& where, uint64_t draft_bytes, std::string& err) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *m.file;
     if (err = lamina::core::gemma4_file_problem(gm); !err.empty()) return false;
     if (err = read_geometry(gm.meta(), m.g); !err.empty()) return false;
+    if (!plan_stages(gm, m, where, draft_bytes, err)) return false;
     const Geometry& g = m.g;
+    const int S = (int) m.stage_dev.size();
     Loader L(gm, m.weights);
     if (!L.read_ahead([](const std::string& n) { return n.find("_exps.weight") == std::string::npos; }, 8, false, err))
         return false;
-    m.embd = L.mat("token_embd.weight");
-    m.embd_row = K::iq_row_bytes(m.embd.type, g.n_embd);
-    m.out_norm = L.vec("output_norm.weight");
-    m.rope_ff = L.vec("rope_freqs.weight");
-    if (g.n_ple > 0 && !ple_table(L, m)) m.ple = L.mat("per_layer_token_embd.weight");
-    if (g.n_ple > 0) {
-        m.ple_row = K::iq_row_bytes(m.ple.type, g.n_ple * g.n_layers);
-        m.ple_model = L.mat("per_layer_model_proj.weight");
-        m.ple_model_norm = L.vec("per_layer_proj_norm.weight");
-    }
+    std::vector<uint64_t> stage_bytes((size_t) S, 0);
     m.layers.resize((size_t) g.n_layers);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        Layer& y = m.layers[(size_t) l];
-        const std::string p = "blk." + std::to_string(l) + ".";
-        attention(L, g, l, y);
-        y.kv_layer = (int) g.kv_layer(l);
-        if (y.kv_layer == l) {
-            y.k_norm = L.vec(p + "attn_k_norm.weight");
-            y.wk = L.mat(p + "attn_k.weight");
-            if (L.has(p + "attn_v.weight")) y.wv = L.mat(p + "attn_v.weight");
+    for (int s = 0; s < S; ++s) {   // each stage's layers on its GPU, the last's the embedding and the final norm
+        CK(cudaSetDevice(m.stage_dev[(size_t) s]));
+        const uint64_t before = L.bytes;
+        const float* rope_ff = L.vec("rope_freqs.weight");
+        if (s == 0 && g.n_ple > 0) {
+            if (!ple_table(L, m)) m.ple = L.mat("per_layer_token_embd.weight");
+            m.ple_row = K::iq_row_bytes(m.ple.type, g.n_ple * g.n_layers);
+            m.ple_model = L.mat("per_layer_model_proj.weight");
+            m.ple_model_norm = L.vec("per_layer_proj_norm.weight");
         }
-        if (g.n_ple > 0) {
-            y.ple_gate = L.mat(p + "inp_gate.weight");
-            y.ple_proj = L.mat(p + "proj.weight");
-            y.ple_norm = L.vec(p + "post_norm.weight");
+        for (int64_t l = m.stage_begin(s); l < m.stage_end[(size_t) s]; ++l) {
+            Layer& y = m.layers[(size_t) l];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            attention(L, g, l, y);
+            if (y.full) y.rope_ff = rope_ff;
+            y.kv_layer = (int) g.kv_layer(l);
+            if (y.kv_layer == l) {
+                y.k_norm = L.vec(p + "attn_k_norm.weight");
+                y.wk = L.mat(p + "attn_k.weight");
+                if (L.has(p + "attn_v.weight")) y.wv = L.mat(p + "attn_v.weight");
+            }
+            if (g.n_ple > 0) {
+                y.ple_gate = L.mat(p + "inp_gate.weight");
+                y.ple_proj = L.mat(p + "proj.weight");
+                y.ple_norm = L.vec(p + "post_norm.weight");
+            }
         }
+        if (s + 1 == S) {
+            m.embd = L.mat("token_embd.weight");
+            m.embd_row = K::iq_row_bytes(m.embd.type, g.n_embd);
+            m.out_norm = L.vec("output_norm.weight");
+            m.rope_ff = rope_ff;
+        }
+        stage_bytes[(size_t) s] += L.bytes - before;
     }
     std::vector<int> last_reader((size_t) g.n_layers);
     for (int l = 0; l < (int) g.n_layers; ++l) last_reader[(size_t) m.layers[(size_t) l].kv_layer] = l;
@@ -193,16 +309,27 @@ bool load(const std::string& path, Model& m, std::string& err) {
     L.drop_ahead();
     for (int64_t l = 0; g.moe() && l < g.n_layers; ++l) {   // a layer's experts in host memory at a time
         const std::string p = "blk." + std::to_string(l) + ".";
+        const int s = m.stage_of(l);
+        CK(cudaSetDevice(m.stage_dev[(size_t) s]));
+        const uint64_t before = L.bytes;
         if (!L.read_ahead([&](const std::string& n) { return n.starts_with(p) && n.ends_with("_exps.weight"); }, 8,
                           false, err) ||
             !experts(L, g, l, m.layers[(size_t) l], err) || !L.send(err))
             return false;
+        stage_bytes[(size_t) s] += L.bytes - before;
         L.drop_ahead();
     }
+    CK(cudaSetDevice(m.stage_dev.back()));
     m.end_ids = end_ids(gm.meta());
     m.image_pad = (int32_t) gm.meta().token_id("<|image|>");
     m.gib = (double) L.bytes / (double) lamina::kGiB;
-    std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU in %.1f s\n", path.c_str(), m.gib, ms_since(t0) / 1000.0);
+    std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), m.gib, S > 1 ? "s" : "",
+                 ms_since(t0) / 1000.0);
+    for (int s = 0; S > 1 && s < S; ++s)
+        std::fprintf(stderr, "lamina: layers %d-%d on GPU %d, %.2f GiB%s\n", m.stage_begin(s),
+                     m.stage_end[(size_t) s] - 1, m.stage_dev[(size_t) s],
+                     (double) stage_bytes[(size_t) s] / (double) lamina::kGiB,
+                     s + 1 == S ? " with the embedding (the head's)" : "");
     if (m.ple_host.h != nullptr)
         std::fprintf(stderr, "lamina: the per-layer inputs' table in pinned RAM, %.2f GiB\n",
                      (double) m.ple.n_out * (double) m.ple_row / (double) lamina::kGiB);
@@ -210,6 +337,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
 }
 
 bool load_drafter(const std::string& path, Model& m, std::string& err) {
+    CK(cudaSetDevice(m.stage_dev.back()));
     auto file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *file;
     Drafter& d = m.drafter;
@@ -226,13 +354,15 @@ bool load_drafter(const std::string& path, Model& m, std::string& err) {
     d.head = L.mat("token_embd.weight");
     d.out_norm = L.vec("output_norm.weight");
     for (const Mat* w : {&d.pre, &d.post, &d.head})
-        if (!K::native_mmvq_supported(w->type)) {
-            err = path + ": a matrix of type " + std::to_string(w->type) + ", which the native MMVQ does not take";
+        if (!lamina::core::gemma4_matrix_type(w->type)) {
+            err = path + ": a matrix of type " + std::to_string(w->type) + ", which Gemma 4's products do not take";
             return false;
         }
     d.layers.resize((size_t) d.g.n_layers);
     for (int64_t l = 0; l < d.g.n_layers; ++l) {
-        attention(L, d.g, l, d.layers[(size_t) l]);
+        Layer& y = d.layers[(size_t) l];
+        attention(L, d.g, l, y);
+        if (y.full) y.rope_ff = m.rope_ff;
         d.src.push_back((int) m.g.kv_layer(d.g.full(l) ? m.g.last_full() : m.g.last_swa()));
     }
     if (!L.send(err)) return false;

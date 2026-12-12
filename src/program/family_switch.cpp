@@ -426,24 +426,45 @@ int inkling2_switch(Qwen35Line& q) {
 
 #if defined(LAMINA_HAVE_GEMMA4)
 /// Gemma 4's switch: the exit code of src/gemma4's path, run on --main-gpu (the first --gpu card's), made current
-/// before its first CUDA call; the path runs on that one GPU (the other cards are left out, said)
+/// before its first CUDA call; the other cards (`auto`: every other usable GPU) are the GPUs a layer split may add
+/// (--stage-gpus, the first card's included, in order), each card's reserve= as --stage-reserve-mib ("-": none; the
+/// first card's also as --vram-reserve-mib, where no option names one)
 int gemma4_switch(Qwen35Line& q) {
     const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
     const int dev = switch_main_gpu(q.main_gpu, gpus);
     if (dev < 0) return 2;
-    if (!q.second.empty() && q.second != "-1")
-        std::fprintf(stderr, "lamina: --gpu: Gemma 4's path runs on its main GPU alone: the other cards left out\n");
+    std::vector<int> which;
+    std::vector<int> stages = other_cards(q, gpus, dev, &which);
+    stages.insert(stages.begin(), dev);
     cudaSetDevice(dev);
-    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s\n", lamina::model_family_title(q.family), q.arch.c_str(), dev,
-                 gpus[(size_t) dev].name.c_str());
+    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", lamina::model_family_title(q.family), q.arch.c_str(),
+                 dev, gpus[(size_t) dev].name.c_str(), stages.size() > 1 ? "; a layer split may add GPUs " : "",
+                 ordinals(std::vector<int>(stages.begin() + 1, stages.end())).c_str());
+    std::vector<char*>& rest = q.rest;
     std::string f_reserve = "--vram-reserve-mib", v_reserve;   // (the card's reserve=, where no option names one)
-    const bool given = std::any_of(q.rest.begin(), q.rest.end(), [&](const char* a) { return f_reserve == a; });
+    const bool given = std::any_of(rest.begin(), rest.end(), [&](const char* a) { return f_reserve == a; });
     if (q.main_reserve && !given) {
         v_reserve = std::to_string(*q.main_reserve >> 20);
-        q.rest.push_back(f_reserve.data());
-        q.rest.push_back(v_reserve.data());
+        rest.push_back(f_reserve.data());
+        rest.push_back(v_reserve.data());
     }
-    return lamina::gemma4::run((int) q.rest.size(), q.rest.data());
+    std::string f_stages = "--stage-gpus", v_stages = ordinals(stages), f_keeps = "--stage-reserve-mib", v_keeps = "-";
+    bool any_keep = false;
+    for (size_t i = 0; i < which.size(); ++i) {   // (auto's cards: its settings, the first later card's)
+        const size_t w = which[i] < 0 ? 0 : (size_t) which[i];
+        const bool has = w < q.reserves.size() && q.reserves[w].has_value();
+        v_keeps += "," + (has ? std::to_string(*q.reserves[w] >> 20) : std::string("-"));
+        any_keep = any_keep || has;
+    }
+    if (stages.size() > 1) {
+        rest.push_back(f_stages.data());
+        rest.push_back(v_stages.data());
+    }
+    if (any_keep) {
+        rest.push_back(f_keeps.data());
+        rest.push_back(v_keeps.data());
+    }
+    return lamina::gemma4::run((int) rest.size(), rest.data());
 }
 #endif
 

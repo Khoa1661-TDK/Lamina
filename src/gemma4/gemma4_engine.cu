@@ -3,6 +3,8 @@
 #include "gemma4_engine.hpp"
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -29,19 +31,41 @@ unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b
 
 g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring}; }
 
+constexpr int kMostDevices = 64;   // the devices a kernel's per-device setup tells apart
+
+/// The current device, for a kernel's setup of its own on each (its attributes are a device's)
+int setup_device() {
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    if (dev >= kMostDevices) {
+        std::fprintf(stderr, "lamina: GPU %d: Gemma 4's path tells %d GPUs apart\n", dev, kMostDevices);
+        throw lamina::core::Fatal{1};
+    }
+    return dev;
+}
+
 /// The (row, head) pairs a decode attention block takes: 16 warps at most, and the shared memory the device gives
 template <int HD> int attn_pairs() {
-    static const int n = [] {
-        int dev = 0, most = 0;
-        CK(cudaGetDevice(&dev));
+    static int n[kMostDevices] = {};
+    const int dev = setup_device();
+    if (n[dev] == 0) {
+        int most = 0;
         CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         const int fit = (int) (((size_t) most - g4k::attn_smem<HD>(0)) / (HD * sizeof(float)));
         const int pairs = std::max(1, std::min(16, fit));
         CK(cudaFuncSetAttribute(g4k::k_attn_dec<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) g4k::attn_smem<HD>(pairs)));
-        return pairs;
-    }();
-    return n;
+        n[dev] = pairs;
+    }
+    return n[dev];
+}
+
+/// f() once on each device (a kernel's attribute set where it runs)
+template <class F> void once_per_device(bool (&done)[kMostDevices], F f) {
+    const int dev = setup_device();
+    if (done[dev]) return;
+    f();
+    done[dev] = true;
 }
 
 /// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block: its dynamic shared memory
@@ -49,12 +73,11 @@ template <int HD> int attn_pairs() {
 template <int HD, int MT>
 void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int chunk,
                 int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
-    static const bool set = [] {
+    static bool set[kMostDevices] = {};
+    once_per_device(set, [] {
         CK(cudaFuncSetAttribute(g4fa::k_fa_dec<HD, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(g4fa::DecSmem<HD, MT>)));
-        return true;
-    }();
-    (void) set;
+    });
     const int rows = T * (H / HKV);
     const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + 16 * MT - 1) / (16 * MT)));
     g4fa::k_fa_dec<HD, MT><<<grid, g4fa::dec_threads<HD, MT>(), sizeof(g4fa::DecSmem<HD, MT>), st>>>(
@@ -89,12 +112,11 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
 template <int HD, bool PICTURES>
 void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
                const int32_t* see, cudaStream_t st) {
-    static const bool set = [] {
+    static bool set[kMostDevices] = {};
+    once_per_device(set, [] {
         CK(cudaFuncSetAttribute(g4fa::k_fa<HD, PICTURES>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(g4fa::Smem<HD>)));
-        return true;
-    }();
-    (void) set;
+    });
     const int tt = g4fa::rows<HD>() / (H / HKV);
     g4fa::k_fa<HD, PICTURES>
         <<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, sizeof(g4fa::Smem<HD>), st>>>(
@@ -111,16 +133,28 @@ void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, i
 }   // namespace
 
 void Engine::put_tokens(const int32_t* toks, int T) {
-    CK(cudaStreamSynchronize(st));   // (hpin's last copy read)
-    hpin[0] = (int32_t) pos;
-    std::memcpy(hpin + 1, toks, (size_t) T * 4);
-    CK(cudaMemcpyAsync(pos0, hpin, (size_t) (T + 1) * 4, cudaMemcpyHostToDevice, st));
+    each_card([&](int) {
+        CK(cudaStreamSynchronize(st));   // (hpin's last copy read)
+        hpin[0] = (int32_t) pos;
+        std::memcpy(hpin + 1, toks, (size_t) T * 4);
+        CK(cudaMemcpyAsync(pos0, hpin, (size_t) (T + 1) * 4, cudaMemcpyHostToDevice, st));
+    });
+}
+
+void Engine::hand(int to, int T) {
+    Card& c = cards[(size_t) to];
+    CK(cudaEventRecord(c.ev, c.st));   // (its earlier forward's reads of x done before x is written)
+    CK(cudaStreamWaitEvent(st, c.ev, 0));
+    CK(cudaMemcpyPeerAsync(c.x, c.dev, x, dev, (size_t) T * m->g.n_embd * sizeof(float), st));
+    CK(cudaEventRecord(ev, st));
+    CK(cudaStreamWaitEvent(c.st, ev, 0));
 }
 
 void Engine::quant(const float* in, int n, int T) {
+    px = in;   // (the F16 and BF16 matrices read the floats)
+    pn = n;
+    p16 = kNoImage;
     if (T > kMaxT) {   // a prompt chunk: mm() makes its image for each format
-        px = in;
-        pn = n;
         pimg = kNoImage;
     } else if (T == 1) {
         K::native_quantize_q8_1(in, xq, n, 1, st);
@@ -130,6 +164,10 @@ void Engine::quant(const float* in, int n, int T) {
 }
 
 void Engine::mm(const Mat& w, float* out, int T) {
+    if (float_matrix(w)) {
+        mm_float(w, out, T);
+        return;
+    }
     if (T <= kMaxT) {
         K::native_mmvq_il(w.type, w.d, xq, xil, out, w.n_in, w.n_out, T, st);
         return;
@@ -151,6 +189,33 @@ void Engine::mm(const Mat& w, float* out, int T) {
     }
 }
 
+void Engine::mm_float(const Mat& w, float* out, int T) {
+    const bool f16 = w.type == lamina::GgmlType::F16;
+    const auto* wd = reinterpret_cast<const uint16_t*>(w.d);
+    if (T <= kMaxT) {   // the rows' floats, each weight read once for them
+        if (f16) K::f16_gemv_fp32_mmvf_multi(px, wd, out, w.n_in, w.n_out, T, st);
+        else K::bf16_gemv_fp32_mmvf_multi(px, wd, out, w.n_in, w.n_out, T, st);
+        return;
+    }
+    // a prompt chunk: its rows rounded to the weight's form once an input (as llama.cpp's cuBLAS path rounds them),
+    // the sums FP32 on the tensor cores
+    const int image = f16 ? kF16Image : kBF16Image;
+    if (p16 != image) {
+        const int64_t n = (int64_t) T * pn;
+        g4k::k_round16<<<grid1(n), kThreads, 0, st>>>(px, x16, n, !f16);
+        p16 = image;
+    }
+    K::Gemm16 p;
+    p.x = x16;
+    p.w = wd;
+    p.y = out;
+    p.T = T;
+    p.N = w.n_out;
+    p.K = w.n_in;
+    p.bf16 = !f16;
+    K::gemm16(p, gscr, st);
+}
+
 void Engine::attention(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const LayerCells& c = cells[(size_t) li];
@@ -167,7 +232,7 @@ void Engine::attention(const Layer& L, int li, int T) {
     const bool prompt = T > kMaxT || map_on, apart = prompt && !L.full;
     g4k::k_qkv<<<dim3((unsigned) (L.n_head + (own ? 2 * L.n_kv : 0)), (unsigned) T), L.hd, 0, st>>>(
         qp, kp, L.wv.d ? vp : nullptr, L.q_norm, L.k_norm, qr, cells_of(c), apart ? sk : nullptr, apart ? sv : nullptr,
-        L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.full ? m->rope_ff : nullptr, pos0, g.eps);
+        L.n_head, L.n_kv, L.hd, L.n_rot, L.theta_scale, L.rope_ff, pos0, g.eps);
     const int window = L.full ? 0 : (int) g.n_swa;
     if (prompt) {
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
@@ -193,8 +258,9 @@ void Engine::attention(const Layer& L, int li, int T) {
 }
 
 void Engine::experts(const Layer& L, int T) {
-    if (T > kMaxT && use_mmq) {
-        experts_mmq(L, T);
+    if (T > kMaxT && use_mmq) {   // (use_mmq: the sorted entries' buffers)
+        if (L.gl.gu_type == lamina::GgmlType::BF16) experts_gemm(L, T);
+        else experts_mmq(L, T);
         return;
     }
     for (int r0 = 0; r0 < T; r0 += kMaxT) experts_rows(L, r0, std::min(kMaxT, T - r0));
@@ -207,17 +273,25 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
     const int E = (int) g.n_expert;
     g4k::k_router_logits<<<grid1(E, kThreads / 32), kThreads, 0, st>>>(L.router, ri + at, N, E, T, lg_r);
     g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
-    K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.experts, L.stride, grp_ptr,
-                                                             grp_start, n_groups, ent_dst, ent_tok);
-    quant(h2 + at, N, T);
-    K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, g.n_expert),
-                             n_ent, xq, (int64_t) (N / 32) * 36, escr, erows, st);
+    if (L.gl.gu_type == lamina::GgmlType::BF16) {   // float activations, as llama.cpp's MMVF reads BF16 experts
+        const int FE = (int) g.n_ff_exp;
+        K::bf16_expert_mmvf(L.experts, L.stride, 0, ids, h2 + at, Kp, mq_gu, N, 2 * FE, n_ent, st);
+        g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
+        K::bf16_expert_mmvf(L.experts, L.stride, L.gl.down_off, ids, mq_h, 1, erows, FE, N, n_ent, st);
+    } else {
+        K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.experts, L.stride, grp_ptr,
+                                                                 grp_start, n_groups, ent_dst, ent_tok);
+        quant(h2 + at, N, T);
+        K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * 36, escr, erows,
+                                 st);
+    }
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
 }
 
-void Engine::experts_mmq(const Layer& L, int T) {
+void Engine::route_sorted(const Layer& L, int T) {
     const Geometry& g = m->g;
-    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, n_ent = T * Kp;
     // the router's logits as one product, each row's picks
     K::Gemm32 r;
     r.x = ri;
@@ -236,6 +310,12 @@ void Engine::experts_mmq(const Layer& L, int T) {
     CK(cudaMemcpyAsync(hroute, rmax, 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(hroute + 1, rbounds, ((size_t) E + 1) * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
+}
+
+void Engine::experts_mmq(const Layer& L, int T) {
+    const Geometry& g = m->g;
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
+    route_sorted(L, T);
     // gate+up of each expert's rows, GEGLU, down into the sorted rows; the combine reads them through rinv
     MMQ::quantize(h2, ent_tok, mq_x, L.gl.gu_type, N, N, n_ent, st);
     MMQ::Product gu;
@@ -269,6 +349,34 @@ void Engine::experts_mmq(const Layer& L, int T) {
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
 }
 
+void Engine::experts_gemm(const Layer& L, int T) {
+    const Geometry& g = m->g;
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
+    route_sorted(L, T);
+    // a product per expert over its sorted rows: X its rows (BF16), W its matrix, the rows of Y at its bound
+    auto each = [&](const uint16_t* rows, int n_in, size_t off, float* y, int n_out) {
+        for (int e = 0; e < E; ++e) {
+            const int b = hroute[1 + e], n = hroute[2 + e] - b;
+            if (n == 0) continue;
+            K::Gemm16 p;
+            p.x = rows + (size_t) b * n_in;
+            p.w = reinterpret_cast<const uint16_t*>(L.experts + (size_t) e * L.stride + off);
+            p.y = y + (size_t) b * n_out;
+            p.T = n;
+            p.N = n_out;
+            p.K = n_in;
+            p.bf16 = true;
+            K::gemm16(p, gscr, st);
+        }
+    };
+    g4k::k_gather_bf16<<<grid1((int64_t) n_ent * N), kThreads, 0, st>>>(h2, ent_tok, ex16, n_ent, N);
+    each(ex16, N, 0, mq_gu, 2 * FE);
+    g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
+    g4k::k_round16<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_h, ex16, (int64_t) n_ent * FE, true);
+    each(ex16, FE, L.gl.down_off, erows, N);
+    g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
+}
+
 void Engine::ffn(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     quant(h, (int) g.n_embd, T);
@@ -280,7 +388,9 @@ void Engine::ffn(const Layer& L, int li, int T) {
     mm(L.down, mlp, T);
     if (L.router) experts(L, T);
     const bool last = li + 1 == (int) m->layers.size();
-    const float* w_next = last ? m->out_norm : m->layers[(size_t) li + 1].attn_norm;
+    // the next layer's input norm: the next card's own after a split's hand-off (part_body)
+    const bool edge = !last && li + 1 == m->stage_end[(size_t) cur];
+    const float* w_next = last ? m->out_norm : edge ? nullptr : m->layers[(size_t) li + 1].attn_norm;
     float* h_next = last ? hfin : h;
     const bool ple = L.ple_gate.d != nullptr;   // (its block after the MLP's residual, the layer's scale after it)
     g4k::k_layer_end<<<T, kRowThreads, 0, st>>>(x, mlp, L.post_ffw1, L.router ? moe : nullptr, L.post_ffw2, L.post_ffw,
@@ -324,7 +434,7 @@ void Engine::layer(int li, int T) {
 void Engine::head(const float* hn, int rows, float* lg, int32_t* pk) {
     const Geometry& g = m->g;
     quant(hn, (int) g.n_embd, rows);
-    K::native_mmvq_il(m->embd.type, m->embd.d, xq, xil, lg, (int) g.n_embd, (int) g.n_vocab, rows, st);
+    mm(m->embd, lg, rows);
     if (g.softcap > 0) {
         const int64_t n = (int64_t) rows * g.n_vocab;
         g4k::k_softcap<<<grid1(n), kThreads, 0, st>>>(lg, n, 1.0f / g.softcap, g.softcap);
@@ -332,27 +442,51 @@ void Engine::head(const float* hn, int rows, float* lg, int32_t* pk) {
     K::argmax_rows(lg, rows, (int) g.n_vocab, argmax_scratch, pk, st);
 }
 
-void Engine::forward_body(int T, int heads) {
+void Engine::part_body(int T, int heads) {
     const Geometry& g = m->g;
-    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, tok, T, g.n_embd, x, st);
-    g4k::k_embed_norm<<<T, kRowThreads, 0, st>>>(x, d_img, map_on ? d_map : nullptr, std::sqrt((float) g.n_embd),
-                                                 m->layers[0].attn_norm, h, (int) g.n_embd, g.eps);
-    if (m->ple.d != nullptr) ple_inputs(T);
-    for (int li = 0; li < (int) m->layers.size(); ++li) layer(li, T);
+    const int N = (int) g.n_embd, l0 = m->stage_begin(cur), l1 = m->stage_end[(size_t) cur];
+    if (l0 == 0) {   // (a split's embedding rows: the last card's, handed to this one by forward)
+        if (cards.empty()) K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, tok, T, g.n_embd, x, st);
+        g4k::k_embed_norm<<<T, kRowThreads, 0, st>>>(x, d_img, map_on ? d_map : nullptr, std::sqrt((float) N),
+                                                     m->layers[0].attn_norm, h, N, g.eps);
+        if (m->ple.d != nullptr) ple_inputs(T);
+    } else {   // the handed rows' norm for this card's first layer, as the layer before would have made it
+        g4k::k_rms<<<T, kRowThreads, 0, st>>>(x, N, m->layers[(size_t) l0].attn_norm, h, N, N, g.eps);
+    }
+    for (int li = l0; li < l1; ++li) layer(li, T);
+    if (l1 < g.n_layers) return;
     // the last row's normed hidden: the drafter's seed
-    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (T - 1) * g.n_embd, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
-    if (heads > 0) head(hfin + (size_t) (T - heads) * g.n_embd, heads, logits, pick);
+    CK(cudaMemcpyAsync(hlast, hfin + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+    if (heads > 0) head(hfin + (size_t) (T - heads) * N, heads, logits, pick);
 }
 
-void Engine::forward(int T, int heads) {
+void Engine::forward_part(int T, int heads) {
     // graphs for the decode and verify windows (every row's logits), eagerly otherwise
     if (use_graphs && !map_on && heads == T) {
         cudaGraphExec_t& gr = gx[T];
-        if (!gr) gr = lamina::core::graph_capture(st, [&] { forward_body(T, heads); });
+        if (!gr) gr = lamina::core::graph_capture(st, [&] { part_body(T, heads); });
         CK(cudaGraphLaunch(gr, st));
         return;
     }
-    forward_body(T, heads);
+    part_body(T, heads);
+}
+
+void Engine::forward(int T, int heads) {
+    if (cards.empty()) {
+        forward_part(T, heads);
+        return;
+    }
+    // a layer split: the embedding's rows where the embedding is (the last card, the head's), to the first card; each
+    // card's layers, its rows to the next
+    const int last = n_cards() - 1;
+    use_card(last);
+    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, m->g.n_vocab, tok, T, m->g.n_embd, x, st);
+    hand(0, T);
+    for (int s = 0; s <= last; ++s) {
+        use_card(s);
+        forward_part(T, heads);
+        if (s < last) hand(s + 1, T);
+    }
 }
 
 void Engine::draft_step() {
@@ -372,9 +506,9 @@ void Engine::draft_step() {
         quant(h, N, 1);
         mm(L.wq, qp, 1);
         // q alone (no K / V of its own): its rows of k_qkv, at the next position
-        g4k::k_qkv<<<dim3((unsigned) L.n_head, 1), L.hd, 0, st>>>(
-            qp, nullptr, nullptr, L.q_norm, nullptr, qr, cells_of(c), nullptr, nullptr, L.n_head, L.n_kv, L.hd, L.n_rot,
-            L.theta_scale, L.full ? m->rope_ff : nullptr, d_pos, dg.eps);
+        g4k::k_qkv<<<dim3((unsigned) L.n_head, 1), L.hd, 0, st>>>(qp, nullptr, nullptr, L.q_norm, nullptr, qr,
+                                                                  cells_of(c), nullptr, nullptr, L.n_head, L.n_kv, L.hd,
+                                                                  L.n_rot, L.theta_scale, L.rope_ff, d_pos, dg.eps);
         // its cells: the model's up to the position before (d_pos[1]), a window layer's the window's others
         const int window = L.full ? 0 : (int) dg.n_swa - 1, n_chunk = L.full ? chunks_full : chunks_swa;
         if (L.hd == 512)
@@ -397,7 +531,7 @@ void Engine::draft_step() {
     }
     // the drafter's head (its own embedding) and its next step's state
     quant(d_hn, N, 1);
-    K::native_mmvq(D.head.type, D.head.d, xq, d_logits, N, (int) dg.n_vocab, 1, st);
+    mm(D.head, d_logits, 1);
     K::argmax_rows(d_logits, 1, (int) dg.n_vocab, argmax_scratch, d_pick, st);
     mm(D.post, d_h, 1);
 }

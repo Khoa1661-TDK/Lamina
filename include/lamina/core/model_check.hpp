@@ -53,6 +53,9 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o);
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o = {});
 /// Gemma 4's (gemma4: E2B, E4B, 12B, 26B-A4B, 31B)
 std::string gemma4_file_problem(const GgufModel& m);
+/// Whether Gemma 4's path multiplies by a dense matrix of `type`: the native MMVQ's formats (q8_1 activations), F16
+/// and BF16 (float activations)
+bool gemma4_matrix_type(int type);
 
 /// Why the Qwen3.6 / Qwen3.8-27B path refuses the LoRA adapter whose GGUF is `adapter` for the model `model` (its
 /// load calls this first, its words): the adapter's own rules (general.type adapter, adapter.type lora, no aLoRA,

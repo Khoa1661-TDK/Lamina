@@ -1,7 +1,8 @@
 {
   "model": "../Lamina-data/models/gemma-4-26B-A4B-it-qat/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
   "gpu": [
-    "RTX 3090"
+    "RTX 3090",
+    "auto"
   ],
   "args": {},
   "cwd": "..",

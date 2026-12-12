@@ -502,6 +502,18 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     return {};
 }
 
+bool gemma4_matrix_type(int type) {
+    return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16;
+}
+
+namespace {
+/// Gemma 4's dense matrices (gemma4_matrix_type)
+std::string gemma4_matrix_problem(const std::string& name, const TensorInfo& t) {
+    return gemma4_matrix_type((int) t.type) ? std::string()
+                                            : name + " is " + t.type_name() + ", which Gemma 4's products do not take";
+}
+}   // namespace
+
 std::string gemma4_file_problem(const GgufModel& m) {
     gemma4::Geometry g;
     if (std::string e = gemma4::read_geometry(m.meta(), g); !e.empty()) return e;
@@ -510,9 +522,9 @@ std::string gemma4_file_problem(const GgufModel& m) {
     // head's too), the experts' blobs
     FirstProblem fp(m);
     auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };
-    auto mat = [&](const std::string& name) { fp.need(name, mmvq_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, gemma4_matrix_problem); };
     if (const TensorInfo* t = fp.find("token_embd.weight");
-        t && (!K::iq_embed_supported((int) t->type, g.n_embd) || !K::native_mmvq_supported((int) t->type)))
+        t && (!K::iq_embed_supported((int) t->type, g.n_embd) || !gemma4_matrix_type((int) t->type)))
         return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
                " values, which the embedding and the head do not read";
     f32("output_norm.weight");
@@ -553,7 +565,13 @@ std::string gemma4_file_problem(const GgufModel& m) {
         const TensorInfo* tg = fp.find(p + "ffn_gate_up_exps.weight");
         const TensorInfo* td = fp.find(p + "ffn_down_exps.weight");
         if (!tg || !td) break;
-        if (!K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp))
+        // (MXFP4 too, whose FP4 tensor-core activations need no row scales, not NVFP4, which needs them; BF16 gate/up
+        // and down both, on float activations)
+        const bool nvfp4 = tg->type == GgmlType::NVFP4 || td->type == GgmlType::NVFP4,
+                   bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16,
+                   some_bf16 = tg->type == GgmlType::BF16 || td->type == GgmlType::BF16;
+        if (!bf16 && (nvfp4 || some_bf16 ||
+                      !K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp, true)))
             return at + ": experts of " + tg->type_name() + " gate/up and " + td->type_name() +
                    " down rows, which the expert kernels do not read at this geometry";
     }

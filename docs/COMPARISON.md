@@ -50,6 +50,7 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
 - [Gemma 4](#gemma-4) (Google's E2B, E4B, 12B, 26B-A4B and 31B, unsloth's QAT files, each on one RTX 3090): with the
   model's MTP drafter in both, Lamina writes 1.09-1.31x as fast as llama.cpp and reads 16-78K-token prompts
   1.03-1.32x as fast as llama.cpp at its fastest micro-batch (edits' 2.6K-token prompts 1.2-2.1x at its default).
+  unsloth's other quants, from Q2_K to BF16, spot-checked: the files over 24 GB split over two or three cards.
 
 ## The PC and the engines
 
@@ -630,6 +631,32 @@ thinking), and Lamina stands closer to the CPU run than llama.cpp's CUDA run doe
 Pictures: the CPU encoder's rows equal mtmd's to the bit on the 12B, the 26B-A4B and the 31B, the GPU encoder's within
 1%; the picture questions 11 of 11 on those three and on E2B, 10 of 11 on E4B, the same answers as llama.cpp's (an
 option's probability within 0.03 of llama.cpp's).
+
+The other files of unsloth's non-QAT 12B, 26B-A4B and 31B repositories, spot checks of 2026-12-12: generation after
+the 30-token code prompt without drafts (Lamina's engine generating, llama.cpp's server writing the reference text it
+is checked along), the agreement as above (the short prompt, thinking and the edit where all three ran). A file one
+RTX 3090 does not hold runs over several cards in both: llama.cpp over the three by their memory (`--device`), Lamina
+over the fewest of the preset's cards that hold it (the RTX 3090, the RTX 5070 Ti, the other RTX 3090), each card's
+bytes in proportion to its free VRAM.
+
+| File | Lamina's cards | Generation, llama.cpp / Lamina (t/s) | Argmax agreement | Mean KL |
+|---|---|---|---|---|
+| 12B Q4_0 | one | 79.6 / 89.0 | 99.0% / 98.0% / 100% | 6.3e-3 / 4.8e-3 / 1.4e-6 |
+| 12B Q4_1 | one | 75.3 / 84.1 | 99.0% / 98.5% / 100% | 5.3e-3 / 3.1e-3 / 3.1e-6 |
+| 12B UD-Q2_K_XL | one | 74.2 / 86.7 | 99.0% / 98.5% / 100% | 3.0e-3 / 2.4e-3 / 2.0e-3 |
+| 12B UD-Q8_K_XL (F16 and BF16 matrices) | one | 48.5 / 52.7 | 98.5% / 99.0% / 100% | 1.8e-3 / 4.6e-4 / 1.1e-7 |
+| 12B BF16 | two | 31.5 / 33.5 | 100% / 100% / 100% | 7.1e-6 / 6.2e-6 / 6.7e-8 |
+| 26B-A4B MXFP4_MOE | one | 104.6 / 131.7 | 100% / 98.75% / 100% | 2.0e-3 / 2.0e-3 / 1.5e-7 |
+| 26B-A4B Q8_0 | two | 63.9 / 117.2 | 100% / - / 100% | 8.1e-4 / - / 4.6e-7 |
+| 26B-A4B UD-Q8_K_XL (BF16 experts in a layer) | two | 89.7 / 127.4 | 100% / 99.25% / 100% | 1.2e-3 / 1.2e-3 / 3.3e-7 |
+| 26B-A4B BF16 (BF16 experts) | three | 43.6 / 57.4 | 100% / - / 100% | 4.9e-5 / - / 8.9e-8 |
+| 31B UD-IQ2_XXS | one | 38.7 / 43.2 | 100% / 99.25% / 99.75% | 4.3e-4 / 4.8e-4 / 7.5e-3 |
+| 31B Q5_K_M | two | 20.8 / 34.4 | 99.5% | 4.3e-4 |
+| 31B Q8_0 | three | 22.5 / 24.1 | 100% | 2.7e-4 |
+
+The Q4_1 and F16 files' KL is higher than the BF16 file's for llama.cpp's own rounding on this card: its Q4_1 dot
+products multiply the two scales in halves, and its F16 products sum in halves; Lamina's sums are floats (BF16, where
+both engines sum floats, agrees to 7e-6). The 31B's BF16 (57 GiB) is more than these three cards hold.
 
 ## Features
 

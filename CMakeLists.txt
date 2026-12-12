@@ -363,6 +363,9 @@ if(LAMINA_ENABLE_CUDA)
   # the layers a --prompt-split stage may start at (lamina/prefill/split.hpp; CPU only)
   add_executable(split_stages_test tests/prefill/split_stages_test.cpp)
   target_link_libraries(split_stages_test PRIVATE lamina_prefill)
+  # Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp; CPU only)
+  add_executable(gemma4_split_test tests/core/gemma4_split_test.cpp)
+  target_include_directories(gemma4_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # peer_link's choice of peer access between two GPUs on times measured (lamina/core/peer_link.hpp; CPU only)
   add_executable(peer_pick_test tests/core/peer_pick_test.cpp src/core/peer_rules.cpp)
   target_include_directories(peer_pick_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -511,6 +514,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME adaptive_guard_test COMMAND adaptive_guard_test)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME split_stages_test COMMAND split_stages_test)
+    add_test(NAME gemma4_split_test COMMAND gemma4_split_test)
     add_test(NAME peer_pick_test COMMAND peer_pick_test)
     add_test(NAME gemm_plan_test COMMAND gemm_plan_test)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
@@ -1384,7 +1388,7 @@ endif()
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  qwen_form_test gemma4_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
+             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test inkling2_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test

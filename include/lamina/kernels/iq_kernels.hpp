@@ -96,9 +96,9 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 /// down).  Other formats only have the fast kernels; native_expert_grouped refuses any other pair but q8_1's.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
-/// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - the Inkling 2 path's, which
-/// reads their per-expert scales (NativeExpertLayout::scale_off) and gives the FP4 tensor cores their own activations;
-/// the other paths' loaders and prompt kernels do neither.
+/// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - for a path whose loader reads
+/// their per-expert scales (NativeExpertLayout::scale_off) where a file has them and whose prompts give the FP4 tensor
+/// cores their own activations (Inkling 2's; Gemma 4's MXFP4, through MMQ::quantize); the other paths do neither.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows = false) noexcept;
 /// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q5_1, Q8_0; `row_bytes` apart,
 /// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device); `q5k_fma`:

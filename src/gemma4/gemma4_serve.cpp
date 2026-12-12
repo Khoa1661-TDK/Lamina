@@ -5,12 +5,14 @@
 
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 
 using lamina::program::serve_print;
@@ -320,10 +322,25 @@ struct Args {
     std::string model, tokens, force, dump_full, emb_file, drafter, drafter_flag = lamina::kDrafterFlag;
     int64_t max_ctx = 0;               // (0: what the free VRAM holds, up to the trained context)
     std::optional<uint64_t> reserve;   // the VRAM left free (core::gpu_default_reserve's)
+    // the layer split: the GPUs it may take (CUDA ordinals, the model's first: the family switch's --gpu cards; none:
+    // the current one), the layers each takes (none: the fewest that hold the model), each one's reserve in MiB ("-":
+    // its default)
+    std::vector<std::string> stage_gpus, layer_split, stage_reserve;
     int n_gen = 64, drafts = kDraftsPerStep, prefill = kPrefillRows, prefill_max = kPrefillMaxRows;
     bool serve = false, graphs = true, vision = false;
     lamina::core::CacheOptions copt;
 };
+
+/// A comma-separated list's items
+std::vector<std::string> items(const std::string& v) {
+    std::vector<std::string> out;
+    for (size_t at = 0; at <= v.size();) {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        out.push_back(v.substr(at, comma - at));
+        at = comma + 1;
+    }
+    return out;
+}
 
 int parse_args(int argc, char** argv, Args& o) {
     o.copt.every = 8192;   // (a checkpoint at each multiple of 8,192 cells of a read)
@@ -339,6 +356,9 @@ int parse_args(int argc, char** argv, Args& o) {
         if (a == "--native" || a == "--model") o.model = next();
         else if (a == "--max-context") o.max_ctx = std::max<int64_t>(0, std::atoll(next()));
         else if (a == "--vram-reserve-mib") o.reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
+        else if (a == "--stage-gpus") o.stage_gpus = items(next());
+        else if (a == "--layer-split") o.layer_split = items(next());
+        else if (a == "--stage-reserve-mib") o.stage_reserve = items(next());
         else if (a == "--tokens") o.tokens = next();
         else if (a == "--tokens-file") {
             if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
@@ -475,12 +495,37 @@ int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
     if (check_only) return 0;
+    // where the layers go: the GPUs and each one's reserve (the first's --vram-reserve-mib, else the card's
+    // reserve=), the layers each takes, the context and the prompt chunk the plan keeps room for
+    Placement where;
+    for (const std::string& d : o.stage_gpus) where.devs.push_back(std::atoi(d.c_str()));
+    if (where.devs.empty()) {
+        int dev = 0;
+        CK(cudaGetDevice(&dev));
+        where.devs = {dev};
+    }
+    CK(cudaSetDevice(where.devs[0]));
+    for (size_t i = 0; i < where.devs.size(); ++i) {
+        const std::string r = i < o.stage_reserve.size() ? o.stage_reserve[i] : "-";
+        where.reserve.push_back(i == 0 && o.reserve      ? *o.reserve
+                                : !r.empty() && r != "-" ? (uint64_t) std::max(0LL, std::atoll(r.c_str())) << 20
+                                                         : lamina::core::gpu_default_reserve(where.devs[i]));
+    }
+    for (const std::string& c : o.layer_split) where.split.push_back(std::atoi(c.c_str()));
+    where.ctx = o.max_ctx;
+    where.chunk = o.prefill;
+    // the split's cards' peer copies checked before the model fills their memory (a process of its own)
+    if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
+    std::error_code ec;
+    const uint64_t draft_bytes = o.drafter.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.drafter, ec);
     std::string err;
     Model m;
-    if (!load(o.model, m, err) || (!o.drafter.empty() && !load_drafter(o.drafter, m, err))) {
+    if (!load(o.model, m, where, draft_bytes, err) || (!o.drafter.empty() && !load_drafter(o.drafter, m, err))) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
+    std::vector<uint64_t> reserve;   // (by stage: the GPUs the plan took, in where's order)
+    for (size_t s = 0; s < m.stage_dev.size(); ++s) reserve.push_back(where.reserve[s]);
     Engine E;
     E.use_graphs = o.graphs;
     E.vision = o.vision || !o.emb_file.empty();
@@ -489,10 +534,7 @@ int run_engine(int argc, char** argv, bool check_only) {
                      "lamina: the model's vocabulary has no <|image|> token, so --vision has no cells to fill\n");
         return 2;
     }
-    int dev = 0;
-    CK(cudaGetDevice(&dev));
-    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill, o.prefill_max,
-           o.reserve.value_or(lamina::core::gpu_default_reserve(dev)));
+    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill, o.prefill_max, reserve);
     E.drafts = m.drafter.on ? o.drafts : 0;
     if (o.serve) {
         Serve sv(E, o.copt);

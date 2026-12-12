@@ -108,6 +108,13 @@ __global__ void k_geglu(const float* g, const float* u, float* out, int64_t n) {
     if (i < n) out[i] = u[i] * gelu_tanh(g[i]);
 }
 
+/// x's n floats rounded to nearest-even F16, or (bf16) BF16 as ggml rounds them: a prompt chunk's input to an F16 or
+/// BF16 matrix
+__global__ void k_round16(const float* x, uint16_t* y, int64_t n, bool bf16) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = bf16 ? lamina::kernels::bf16_from_f32(x[i]) : __half_as_ushort(__float2half_rn(x[i]));
+}
+
 /// The tokens whose per-layer table rows T rows read: their own, a picture's row token 0's (map[t] >= 0)
 __global__ void k_ple_tokens(const int32_t* tok, const int32_t* map, int32_t* out, int T) {
     const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
@@ -433,6 +440,12 @@ __global__ void k_geglu_rows(const float* gu, float* out, int64_t rows, int nf) 
     if (i >= rows * nf) return;
     const int64_t r = i / nf, j = i % nf;
     out[i] = gu[r * 2 * nf + nf + j] * gelu_tanh(gu[r * 2 * nf + j]);
+}
+
+/// y[i] = x row rows[i] rounded to BF16 as ggml rounds it, n values a row: entries' rows gathered for the tensor cores
+__global__ void k_gather_bf16(const float* x, const int32_t* rows, uint16_t* y, int64_t n_rows, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_rows * n) y[i] = lamina::kernels::bf16_from_f32(x[(size_t) rows[i / n] * n + i % n]);
 }
 
 /// out[t] = the sum over k of entry t K + k's row times wts[t K + k], in pick order: the entry's row of `rows` (map:
