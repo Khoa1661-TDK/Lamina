@@ -23,8 +23,9 @@ using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 namespace fa64 = lamina::kernels::fa64;
 
-constexpr int kBc = 32;                 // cells a tile
-constexpr int kWarps = 8;               // warps a block
+constexpr int kBc = 32;          // cells a tile
+constexpr int kSRow = kBc + 8;   // a row's floats in the halves' scores: a half-warp's four rows on distinct banks
+constexpr int kWarps = 8;        // warps a block
 constexpr int kThreads = 32 * kWarps;   // threads a block
 constexpr int kDW = 256;                // a warp's dims of its rows
 constexpr int kQSteps = kDW / 16;       // the scores' k steps a warp takes
@@ -38,7 +39,7 @@ template <int HD> __host__ __device__ constexpr int rows() { return kWarps / hal
 template <int HD> struct Smem {
     __half k[kBc * HD];
     __half v[kBc * HD];
-    float s[halves<HD>() > 1 ? halves<HD>() * rows<HD>() * kBc : 1];   // each half's scores [half][row][cell]
+    float s[halves<HD>() > 1 ? halves<HD>() * rows<HD>() * kSRow : 1];   // each half's scores [half][row][cell]
 };
 
 /// A layer's cells as the prompt attention reads them: [HKV][cap][HD] FP16 by position (a window layer's ring by
@@ -183,12 +184,12 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
                 mma16816(s[2 * np + 1], qa[k], b[2], b[3]);
             }
         if constexpr (NH > 1) {   // this half's scores for the other's warp
-            float* mine = sm.s + hf * R * kBc;
+            float* mine = sm.s + hf * R * kSRow;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
                 const int c = 8 * n + 2 * tig;
-                *reinterpret_cast<float2*>(mine + rA * kBc + c) = make_float2(s[n][0], s[n][1]);
-                *reinterpret_cast<float2*>(mine + rB * kBc + c) = make_float2(s[n][2], s[n][3]);
+                *reinterpret_cast<float2*>(mine + rA * kSRow + c) = make_float2(s[n][0], s[n][1]);
+                *reinterpret_cast<float2*>(mine + rB * kSRow + c) = make_float2(s[n][2], s[n][3]);
             }
         }
         cp_wait<0>();      // this tile's V (loaded while the scores were taken)
@@ -196,12 +197,12 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
         if (it + 1 < n_tiles) load<HD>(sm.k, src.k, src.sk, src, kvh, HKV, base + kBc, min(kBc, hi - base - kBc), p0);
         cp_commit();
         if constexpr (NH > 1) {   // the other half's scores added (the same sum on both warps)
-            const float* other = sm.s + (1 - hf) * R * kBc;
+            const float* other = sm.s + (1 - hf) * R * kSRow;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
                 const int c = 8 * n + 2 * tig;
-                const float2 a = *reinterpret_cast<const float2*>(other + rA * kBc + c);
-                const float2 b = *reinterpret_cast<const float2*>(other + rB * kBc + c);
+                const float2 a = *reinterpret_cast<const float2*>(other + rA * kSRow + c);
+                const float2 b = *reinterpret_cast<const float2*>(other + rB * kSRow + c);
                 s[n][0] += a.x;
                 s[n][1] += a.y;
                 s[n][2] += b.x;
