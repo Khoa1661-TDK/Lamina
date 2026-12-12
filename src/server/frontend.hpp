@@ -171,6 +171,9 @@ inline constexpr std::string_view kFuncEnd = "</function>";
 inline constexpr std::string_view kImStart = "<|im_start|>";
 inline constexpr std::string_view kImEnd = "<|im_end|>";
 inline constexpr std::string_view kEndOfText = "<|endoftext|>";
+// Gemma 4's: its bos token's text, a turn's end and the model's turn's opening
+inline constexpr std::string_view kGemma4Bos = "<bos>", kGemma4TurnEnd = "<turn|>\n",
+                                  kGemma4ModelTurn = "<|turn>model\n";
 
 /// where a parameter value ends (-1: none yet; -2: a candidate whose follower has not arrived, `final` accepts it)
 long param_end(std::string_view text, bool final = false);

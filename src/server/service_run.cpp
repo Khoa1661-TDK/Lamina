@@ -37,6 +37,14 @@ bool is_url(const std::string& s) { return starts_with(s, "http://") || starts_w
 /// the answer's part of a max_tokens cap a thinking limit leaves: a quarter, at least kAnswerReserveMin, at most half
 int64_t answer_reserve(int64_t max_new) { return std::min(std::max(kAnswerReserveMin, max_new / 4), max_new / 2); }
 
+constexpr size_t kPromptEndTokens = 32;   // the prompt's last tokens a reply's start is read from (a forced call's
+                                          // opening among them)
+/// the text of a prompt's last tokens
+std::string prompt_end(const Tokenizer& tok, const std::vector<int32_t>& ids) {
+    const size_t n = std::min(ids.size(), kPromptEndTokens);
+    return tok.decode(std::vector<int32_t>(ids.end() - (ptrdiff_t) n, ids.end()));
+}
+
 }   // namespace
 
 Hold Service::turn(Cancel* cancel) {
@@ -689,8 +697,9 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
       force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
                                 svc.tok.form.compact_think())),
-      detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
-      rt(par ? own_rate : svc.rate), request_id(random_hex(12)) {
+      detok(svc.tok, prompt_end(svc.tok, p.ids), p.thinking), tr(trace), waiting(mono_s()),
+      par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
+      request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
     json defaults = model_card_sampling(s.opt.model_arch, thinking);
@@ -704,6 +713,14 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
             for (auto it = sampling.begin(); it != sampling.end(); ++it)
                 if (!it.value().is_null()) merged[it.key()] = it.value();
         sampling = std::move(merged);
+    }
+    if (!s.tok.suppress.empty() && s.engine->batch() == 0) {   // the file's never-sampled tokens, the client's bias
+                                                               // first
+        if (!sampling.is_object()) sampling = json::object();
+        json& bias = sampling[LaminaEngine::kBiasKey];
+        if (!bias.is_object()) bias = json::object();
+        for (const int32_t id : s.tok.suppress)
+            if (!bias.contains(std::to_string(id))) bias[std::to_string(id)] = -LaminaEngine::kBiasMax;
     }
     budget = thinking ? s.reasoning_budget(sampling) : std::nullopt;
     if (thinking && !budget && s.opt.answer_room && max_new && max_new >= kAnswerRoomMinCap) {

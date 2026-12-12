@@ -123,7 +123,9 @@ private:
 /// the text of ids one at a time
 class Detokenizer {
 public:
-    explicit Detokenizer(const Tokenizer& tok) : tok_(tok), pieces_(tok.form) {}
+    /// `prompt_end` (the prompt's last tokens' text) and `thinking`: where the reply starts (ChatForm::Pieces)
+    explicit Detokenizer(const Tokenizer& tok, std::string_view prompt_end = {}, bool thinking = false)
+        : tok_(tok), pieces_(tok.form, prompt_end, thinking) {}
     /// the token's text as the output parser reads it (ChatForm::Pieces)
     std::string push(int32_t id) { return pieces_.piece(dec_.push(tok_.token_bytes(id))); }
     bool pending() const { return dec_.pending(); }

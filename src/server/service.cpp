@@ -530,11 +530,12 @@ Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::sh
     : fit_max_tokens(fit_max_tokens_), engine(std::move(engine_)), tok(tok_), tpl(std::move(tpl_)),
       model(std::move(model_)), vision(std::move(vision_)), sampling_defaults_(std::move(sampling_defaults_)) {
     literals = literal_tags(tok.control_tokens());
-    // the turn's end: the GGUF's eos, and Qwen's markers where they are one token of this vocabulary
-    for (const std::string_view s : {kImEnd, kEndOfText})
+    // the turn's end: the GGUF's eos and eot, and the chat form's markers where they are one token of this vocabulary
+    for (const std::string_view s : tok.form.stop_texts())
         if (const std::vector<int32_t> t = tok.encode(s, true); t.size() == 1) stop_ids.insert(t[0]);
-    if (const auto e = tok.special_ids.find("eos"); e != tok.special_ids.end() && e->second >= 0)
-        stop_ids.insert((int32_t) e->second);
+    for (const char* k : {"eos", "eot"})
+        if (const auto e = tok.special_ids.find(k); e != tok.special_ids.end() && e->second >= 0)
+            stop_ids.insert((int32_t) e->second);
     prompts = std::make_unique<PromptEncoder>(tok);
     started_at = now_s();
     instance_id = random_hex(32);

@@ -165,7 +165,21 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
         if (!drop) msgs.push_back(m);
     }
     try {
-        return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
+        if (!form_.gemma4()) return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
+        // Gemma 4's template reads each tool's "function" and the bos_token llama.cpp gives every template; a render
+        // that ends a turn with a generation prompt asked gets the model's turn (llama.cpp's gemma4 parser's fix-up)
+        json wrapped = tools;
+        if (tools.is_array()) {
+            wrapped = json::array();
+            for (const auto& t : tools)
+                wrapped.push_back(t.is_object() && !t.contains("function") ? json{{"type", "function"}, {"function", t}}
+                                                                           : t);
+        }
+        json kw = kwargs.is_object() ? kwargs : json::object();
+        if (!kw.contains("bos_token")) kw["bos_token"] = std::string(kGemma4Bos);
+        std::string out = run_template(*prog_, source_, msgs, wrapped, add_generation_prompt, kw);
+        if (add_generation_prompt && ends_with(out, kGemma4TurnEnd)) out += kGemma4ModelTurn;
+        return out;
     } catch (const std::exception& e) {
         // the template refused the request (raise_exception, e.g. "No messages provided."): a 400 with its message;
         // any other error is the template's own (the server's 500)
@@ -266,9 +280,10 @@ json ChatTemplate::detect_caps() const {
          {{"role", "assistant"}, {"content", "lamina_caps_answer"}, {"reasoning_content", "lamina_caps_reasoning"}},
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
-    return {{"supports_tools",
-             has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
-                 (form_.blocks() != nullptr || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
+    return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
+                                   (form_.blocks() != nullptr || form_.gemma4() ||   // (forms that show no call in
+                                                                                     // their prompt)
+                                    (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
             {"supports_system_role",
              has(render_probe(json::array({{{"role", "system"}, {"content", "lamina_caps_system"}}, user})),
