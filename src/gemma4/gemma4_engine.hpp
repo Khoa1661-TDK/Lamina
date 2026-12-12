@@ -3,10 +3,12 @@
 //
 //   * the model as lamina/gemma4/geometry.hpp reads it (llama.cpp's src/models/gemma4.cpp is the reference); every
 //     weight on the main GPU in its GGUF blocks: the products on the native MMVQ (a decode or verify window: q8_1
-//     activations) and on llama.cpp's MMQ (a prompt chunk); the 26B-A4B's experts as native blobs, grouped per expert;
+//     activations) and on llama.cpp's MMQ (a prompt chunk); the 26B-A4B's experts as native blobs, grouped per expert
+//     in a window, sorted by expert for MMQ in a prompt chunk;
 //   * T rows at consecutive positions through every layer: q, k, v normed and rotated, the full layers' cells by
-//     position over the context, the window layers' in rings of the window and a window's rows; the GELU MLP (and the
-//     experts beside it); the head the embedding, soft-capped;
+//     position over the context, the window layers' in rings of the window and a window's rows; the attention
+//     flash-decoding in a window, flash attention on the tensor cores in a prompt chunk (gemma4_fa.cuh); the GELU MLP
+//     (and the experts beside it); the head the embedding, soft-capped;
 //   * the drafter (gemma4-assistant, --drafter): its layers' queries over the model's last window and full layers'
 //     cells, a draft at a time at the next position, verified in a window of the model's;
 //   * generate mode: --tokens IDS [--n N] [--force IDS] [--dump-full-logits F] (parity runs against llama.cpp).
@@ -20,6 +22,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/gemma4/engine.hpp"
+#include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/program/head_sampler.hpp"
@@ -54,13 +57,15 @@ struct LayerCells {
 };
 
 constexpr int kChunkCells = 256;   // the decode attention's cells a chunk (gemma4_kernels.cuh's kChunk)
+constexpr int kNoImage = -1;       // Engine::pimg: no image of the input yet
+constexpr int kQ81Image = -2;      // ... the MMVQ's q8_1 image in xq (MMQ's: its format's MMQ::ds_layout)
 
 struct Engine {
     Model* m = nullptr;
     cudaStream_t st = nullptr;
     int64_t ctx = 0;            // the full layers' cells
     int64_t ring = 0;           // a window layer's ring: the window and a window's rows
-    int tmax = kMaxT;           // rows a forward takes (a prompt chunk's)
+    int tmax = kMaxT;           // rows a forward takes: a prompt chunk's (--prefill), at least a window's
     int64_t pos = 0;            // cells holding a processed token
     std::vector<int32_t> seq;   // the tokens in the state, in order
     bool use_graphs = true;
@@ -88,6 +93,21 @@ struct Engine {
     bool map_on = false;
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
 
+    // ---- a prompt chunk's (T > kMaxT)
+    bool use_mmq = false;   // its products on MMQ (every matrix's format and width takes it), else the MMVQ's pieces
+    std::unique_ptr<MMQ::Context> mctx;
+    void* mq_x = nullptr;        // MMQ's image of a product's input (an expert entry's gathered rows too)
+    const float* px = nullptr;   // the input quant() named last, and the image xq or mq_x holds of it
+    int pn = 0, pimg = kNoImage;
+    __half *sk = nullptr, *sv = nullptr;   // a window layer's own K and V [tmax][HKV][hd] until the chunk is done
+    // the experts' entries sorted by expert (gemma4_kernels.cuh's k_route_*), MMQ's row map, their products' rows
+    int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
+    int64_t ident_rows = 0;
+    int32_t* hroute = nullptr;   // pinned: the most rows an expert has, then the bounds
+    float *lg_r = nullptr, *mq_gu = nullptr, *mq_h = nullptr;
+    void* mq_hq = nullptr;
+    lamina::kernels::GemmScratch gscr;
+
     // ---- the drafter (Model::drafter)
     float *d_x = nullptr, *d_h = nullptr, *d_in = nullptr, *d_emb = nullptr, *d_hn = nullptr, *d_hnext = nullptr,
           *d_logits = nullptr;
@@ -104,7 +124,9 @@ struct Engine {
     cudaGraphExec_t gx[kMaxT + 1] = {};
     cudaGraphExec_t gdraft = nullptr;
 
-    void init(Model& model, int64_t max_ctx);
+    /// The buffers and cells for `max_ctx` cells and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's
+    /// forwards)
+    void init(Model& model, int64_t max_ctx, int prefill);
     void reset();   // a fresh sequence
 
     /// The rows' tokens and position on the device (pinned staging)
@@ -130,8 +152,14 @@ struct Engine {
     void attention(const Layer& L, int li, int T);
     void ffn(const Layer& L, int li, int T);
     void experts(const Layer& L, int T);
-    /// y [T][n_out] = W x, x's q8_1 image in xq (quant)
+    /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels
+    void experts_rows(const Layer& L, int r0, int T);
+    /// A prompt chunk's experts on MMQ: the entries sorted by expert, gate+up and down a launch each
+    void experts_mmq(const Layer& L, int T);
+    /// The input of the products after it: T rows of n (a window's q8_1 image in xq at once; a prompt chunk's made by
+    /// mm() for its matrix's format, once for the formats of one image)
     void quant(const float* in, int n, int T);
+    /// out [T][n_out] = W in (quant's input)
     void mm(const Mat& w, float* out, int T);
     void head(const float* hn, int rows, float* lg, int32_t* pk);
 

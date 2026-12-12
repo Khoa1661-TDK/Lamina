@@ -1,7 +1,8 @@
 // src/gemma4/gemma4_kernels.cuh - the Gemma 4 path's own kernels beside the shared ones: the embedding's scale, the
 // norms (each fused with the residual add before it and the norm after it), the attention's preparation (q, k and v
 // normed, RoPE, the cells' store), the decode attention (flash-decoding over 256-cell chunks, the window layers over
-// their ring) and its merge, GEGLU, the router's top-k, the experts' combine, the head's soft cap.  A part of
+// their ring) and its merge, GEGLU, the router's top-k, a prompt chunk's entries sorted by expert, the experts'
+// combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part of
 // gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
@@ -15,7 +16,8 @@ using lamina::kernels::gelu_tanh;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
-constexpr int kThreads = 256;
+constexpr int kThreads = 256;         // an element-wise kernel's block
+constexpr int kRowThreads = 1024;     // a row kernel's block (a row a block: a window's few rows read at once)
 constexpr int kChunk = kChunkCells;   // the decode attention's cells a chunk
 constexpr int kMaxExperts = 256;      // the router's experts at most
 constexpr int kMaxPicks = 16;         // its picks at most
@@ -119,10 +121,11 @@ struct Cells {
 
 /// q, k and v of T rows at positions *pos0 + t: each head RMS-normed (q and k with their weights, v without), q and k
 /// rotated (NEOX over n_rot dims; ff: the frequencies' divisors, or null), q to q_out [T][H][hd], k and v to their
-/// cells in FP16.  v_in null: v is k's projection.  grid (H + 2 HKV, T), block hd (256 or 512).
+/// cells in FP16, or to sk / sv [T][HKV][hd] where given (a window layer's prompt chunk: gemma4_fa.cuh).  v_in null: v
+/// is k's projection.  grid (H + 2 HKV, T), block hd (256 or 512).
 __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, const float* qw, const float* kw,
-                      float* q_out, Cells c, int H, int HKV, int hd, int n_rot, float theta_scale, const float* ff,
-                      const int32_t* pos0, float eps) {
+                      float* q_out, Cells c, __half* sk, __half* sv, int H, int HKV, int hd, int n_rot,
+                      float theta_scale, const float* ff, const int32_t* pos0, float eps) {
     __shared__ float buf[512];
     const int head = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     const int pos = *pos0 + t;
@@ -134,8 +137,9 @@ __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, c
     const float v0 = src[i];
     const float r = rsqrtf(block_sum(v0 * v0) / (float) hd + eps);
     float v = v0 * r;
+    const size_t at = sk != nullptr ? ((size_t) t * HKV + hh) * hd : c.at(hh, pos, hd);
     if (kind == 2) {
-        c.v[c.at(hh, pos, hd) + i] = __float2half(v);
+        (sv != nullptr ? sv : c.v)[at + i] = __float2half(v);
         return;
     }
     v *= kind == 0 ? qw[i] : kw[i];
@@ -150,33 +154,37 @@ __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, c
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (kind == 0) q_out[((size_t) t * H + hh) * hd + i] = v;
-    else c.k[c.at(hh, pos, hd) + i] = __float2half(v);
+    else (sk != nullptr ? sk : c.k)[at + i] = __float2half(v);
 }
 
 /// Decode attention (flash-decoding): T <= 8 rows at positions *pos0 + t, each seeing the cells [lo_r, p_r] (a full
 /// layer: from 0; a window layer: its last `window` positions).  A block takes one chunk of kChunk cells of one KV head
-/// for `np` of its (row, query head) pairs, a warp each (pair i: row i / G, head i % G of the KV head's G = H / HKV).
-/// The chunk's K and V go through shared memory in tiles (FP16), each read once for the block's pairs: a cell's score
-/// on 32 / tile lanes (the dims in an order rotated by the lane, so the lanes read distinct banks), then a lane holds
-/// HD / 32 of the pair's outputs.  Writes each pair's partial accumulator, max and sum for the chunk (k_attn_merge
-/// combines them); a chunk past a row's cells writes nothing for it.  The chunks start at the first row's window
-/// (`window` 0: at 0).  grid (n_chunk, HKV, ceil(T G / np)), block 32 np, dynamic shared attn_smem<HD>(np).
+/// for `np` of its (row, query head) pairs, a warp each (pair i: row i / G, head i % G of the KV head's G = H / HKV),
+/// with kDecWarps warps at least (the others only load).  The chunk's K and V go through shared memory in tiles (FP16)
+/// in two stages through cp.async, the next tile's copies in flight while one is read, each read once for the block's
+/// pairs: a cell's score on 32 / tile lanes (the dims in an order rotated by the lane, so the lanes read distinct
+/// banks), then a lane holds HD / 32 of the pair's outputs.  Writes each pair's partial accumulator, max and sum for
+/// the chunk (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  The chunks start at the
+/// first row's window (`window` 0: at 0).  grid (n_chunk, HKV, ceil(T G / np)), block 32 max(np, kDecWarps), dynamic
+/// shared attn_smem<HD>(np).
 template <int HD> __host__ __device__ constexpr int attn_tile() { return HD >= 512 ? 16 : 32; }
-template <int HD> __host__ __device__ constexpr size_t attn_smem(int pairs) {
-    return (size_t) 2 * attn_tile<HD>() * HD * sizeof(__half) + (size_t) pairs * HD * sizeof(float);
+template <int HD> __host__ __device__ constexpr size_t attn_stage() {   // a stage's K and V tiles, in bytes
+    return (size_t) 2 * attn_tile<HD>() * HD * sizeof(__half);
 }
+template <int HD> __host__ __device__ constexpr size_t attn_smem(int pairs) {
+    return 2 * attn_stage<HD>() + (size_t) pairs * HD * sizeof(float);
+}
+constexpr int kDecWarps = 4;
 template <int HD>
 __global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const int32_t* pos0, int T, int H, int np,
                                                   int window, int n_chunk, float* pacc, float* pm, float* pl) {
-    constexpr int TILE = attn_tile<HD>(), LPC = 32 / TILE, SPAN = HD / 2 / LPC, PER = HD / 32;
-    extern __shared__ uint8_t smem_raw[];
-    __half2* k2 = reinterpret_cast<__half2*>(smem_raw);
-    __half2* v2 = k2 + TILE * HD / 2;
-    float* qs = reinterpret_cast<float*>(v2 + TILE * HD / 2);
+    constexpr int TILE = attn_tile<HD>(), LPC = 32 / TILE, SPAN = HD / 2 / LPC, PER = HD / 32, PIECES = HD / 8;
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    float* qs = reinterpret_cast<float*>(smem_raw + 2 * attn_stage<HD>());
     const int HKV = (int) gridDim.y, G = H / HKV, n_pairs = T * G;
     const int w = (int) threadIdx.x / 32, lane = (int) threadIdx.x % 32;
     const int kvh = (int) blockIdx.y, pair0 = (int) blockIdx.z * np, pair = pair0 + w;
-    const bool live = pair < n_pairs;
+    const bool live = w < np && pair < n_pairs;
     const int r = live ? pair / G : 0, h = kvh * G + (live ? pair % G : 0);
     const int p_first = *pos0, p_r = p_first + r;
     const int lo = window > 0 ? max(0, p_first - window + 1) : 0;
@@ -185,6 +193,19 @@ __global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const
     const int end = min(c0 + kChunk, p_last + 1);
     if (c0 >= end) return;
     const int my_lo = window > 0 ? max(0, p_r - window + 1) : 0;
+    // a tile's K then V into stage `st` (its cells from `base`, up to the chunk's end)
+    auto issue = [&](int st, int base) {
+        uint4* kd = reinterpret_cast<uint4*>(smem_raw + st * attn_stage<HD>());
+        uint4* vd = kd + TILE * PIECES;
+        const int n = min(TILE, end - base);
+        for (int i = (int) threadIdx.x; i < n * PIECES; i += (int) blockDim.x) {
+            const size_t at = c.at(kvh, base + i / PIECES, HD) + (size_t) (i % PIECES) * 8;
+            lamina::kernels::cp_async16(kd + i, c.k + at);
+            lamina::kernels::cp_async16(vd + i, c.v + at);
+        }
+    };
+    issue(0, c0);
+    lamina::kernels::cp_commit();
     float* qw = qs + w * HD;
     if (live)
         for (int d = lane; d < HD; d += 32) qw[d] = q[((size_t) r * H + h) * HD + d];
@@ -193,49 +214,49 @@ __global__ void __launch_bounds__(512) k_attn_dec(const float* q, Cells c, const
     for (int k = 0; k < PER; ++k) acc[k] = 0.f;
     const float2* q2 = reinterpret_cast<const float2*>(qw);
     const int my_cell = lane % TILE, part = lane / TILE;
-    for (int base = c0; base < end; base += TILE) {
+    for (int base = c0, st = 0; base < end; base += TILE, st ^= 1) {
         const int n = min(TILE, end - base);
-        __syncthreads();                                               // the last tile read (and the queries written)
-        for (int i = threadIdx.x; i < n * HD / 8; i += blockDim.x) {   // K and V: 16 bytes a load
-            const int cell = i / (HD / 8), piece = i % (HD / 8);
-            const size_t at = c.at(kvh, base + cell, HD) + (size_t) piece * 8;
-            reinterpret_cast<uint4*>(k2)[i] = *reinterpret_cast<const uint4*>(c.k + at);
-            reinterpret_cast<uint4*>(v2)[i] = *reinterpret_cast<const uint4*>(c.v + at);
-        }
-        __syncthreads();
-        if (!live) continue;
-        float s = 0.f;
-        if (my_cell < n) {
-            const __half2* kr = k2 + my_cell * (HD / 2) + part * SPAN;
-            const float2* qr = q2 + part * SPAN;
-            for (int i = 0; i < SPAN; ++i) {
-                const int d = (i + lane) & (SPAN - 1);
-                const float2 kv = __half22float2(kr[d]);
-                const float2 qv = qr[d];
-                s += qv.x * kv.x + qv.y * kv.y;
+        if (base + TILE < end) issue(st ^ 1, base + TILE);   // (its stage read before the last tile's barrier)
+        lamina::kernels::cp_commit();
+        lamina::kernels::cp_wait<1>();
+        __syncthreads();   // this tile in place (and the queries written)
+        if (live) {
+            const __half2* k2 = reinterpret_cast<const __half2*>(smem_raw + st * attn_stage<HD>());
+            const __half2* v2 = k2 + TILE * HD / 2;
+            float s = 0.f;
+            if (my_cell < n) {
+                const __half2* kr = k2 + my_cell * (HD / 2) + part * SPAN;
+                const float2* qr = q2 + part * SPAN;
+                for (int i = 0; i < SPAN; ++i) {
+                    const int d = (i + lane) & (SPAN - 1);
+                    const float2 kv = __half22float2(kr[d]);
+                    const float2 qv = qr[d];
+                    s += qv.x * kv.x + qv.y * kv.y;
+                }
+            }
+#pragma unroll
+            for (int o = TILE; o < 32; o <<= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            const int cell = base + my_cell;
+            const float sv = lane < TILE && my_cell < n && cell >= my_lo && cell <= p_r ? s : -INFINITY;
+            const float mn = fmaxf(m, warp_max(sv));
+            const float alpha = mn == -INFINITY ? 1.f : expf(m - mn);
+            const float p = sv == -INFINITY ? 0.f : expf(sv - mn);
+            l = l * alpha + warp_sum(p);
+            m = mn;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) acc[k] *= alpha;
+            for (int j = 0; j < n; ++j) {
+                const float pj = __shfl_sync(0xffffffffu, p, j);
+                const __half2* vr = v2 + j * (HD / 2) + lane * (PER / 2);
+#pragma unroll
+                for (int k = 0; k < PER / 2; ++k) {
+                    const float2 vv = __half22float2(vr[k]);
+                    acc[2 * k] += pj * vv.x;
+                    acc[2 * k + 1] += pj * vv.y;
+                }
             }
         }
-#pragma unroll
-        for (int o = TILE; o < 32; o <<= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        const int cell = base + my_cell;
-        const float sv = lane < TILE && my_cell < n && cell >= my_lo && cell <= p_r ? s : -INFINITY;
-        const float mn = fmaxf(m, warp_max(sv));
-        const float alpha = mn == -INFINITY ? 1.f : expf(m - mn);
-        const float p = sv == -INFINITY ? 0.f : expf(sv - mn);
-        l = l * alpha + warp_sum(p);
-        m = mn;
-#pragma unroll
-        for (int k = 0; k < PER; ++k) acc[k] *= alpha;
-        for (int j = 0; j < n; ++j) {
-            const float pj = __shfl_sync(0xffffffffu, p, j);
-            const __half2* vr = v2 + j * (HD / 2) + lane * (PER / 2);
-#pragma unroll
-            for (int k = 0; k < PER / 2; ++k) {
-                const float2 vv = __half22float2(vr[k]);
-                acc[2 * k] += pj * vv.x;
-                acc[2 * k + 1] += pj * vv.y;
-            }
-        }
+        __syncthreads();   // the tile read: its stage takes the tile after next
     }
     if (!live) return;
     const size_t o = ((size_t) r * H + h) * n_chunk + blockIdx.x;
@@ -268,23 +289,11 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
     out[(size_t) row * HD + d] = num / den;
 }
 
-/// The router of T rows: logits = W ri (W [E][n] F32), softmax over the E experts, the top K by probability (the
-/// lower id first on a tie), their probabilities normalized (the sum at least 2^-14, ggml's clamp), each times its
-/// expert's output scale (dscale, or 1) for the combine: ids and weights [T][K].  One block a row, kThreads threads.
-__global__ void k_router(const float* W, const float* ri, const float* dscale, int n, int E, int K, int32_t* ids,
-                         float* wts) {
-    __shared__ float pr[kMaxExperts];
-    const float* x = ri + (size_t) blockIdx.x * n;
-    const int w = (int) threadIdx.x / 32, lane = (int) threadIdx.x % 32, nw = (int) blockDim.x / 32;
-    for (int e = w; e < E; e += nw) {
-        const float* we = W + (size_t) e * n;
-        float s = 0.f;
-        for (int i = lane; i < n; i += 32) s += we[i] * x[i];
-        s = warp_sum(s);
-        if (lane == 0) pr[e] = s;
-    }
-    __syncthreads();
-    if (w != 0) return;
+/// A row's routing from its E logits in pr (shared, overwritten): softmax over the experts, the top K by probability
+/// (the lower id first on a tie), their probabilities normalized (the sum at least 2^-14, ggml's clamp), each times its
+/// expert's output scale (dscale, or 1) for the combine, into ids and wts (K each).  Warp 0 alone.
+__device__ __forceinline__ void route_pick(float* pr, const float* dscale, int E, int K, int32_t* ids, float* wts) {
+    const int lane = (int) threadIdx.x % 32;
     float mx = -INFINITY;
     for (int e = lane; e < E; e += 32) mx = fmaxf(mx, pr[e]);
     mx = warp_max(mx);
@@ -322,17 +331,93 @@ __global__ void k_router(const float* W, const float* ri, const float* dscale, i
     tot = fmaxf(tot, 6.103515625e-5f);
     if (lane == 0)
         for (int k = 0; k < K; ++k) {
-            ids[(size_t) blockIdx.x * K + k] = pid[k];
-            wts[(size_t) blockIdx.x * K + k] = picked[k] / tot * (dscale ? dscale[pid[k]] : 1.f);
+            ids[k] = pid[k];
+            wts[k] = picked[k] / tot * (dscale ? dscale[pid[k]] : 1.f);
         }
 }
 
-/// out[t] = the sum over k of rows[t K + k] * wts[t K + k], in pick order: one block a row
-__global__ void k_combine(const float* rows, const float* wts, int K, float* out, int n) {
+/// The router's logits of T <= kMaxT rows (a decode or verify forward): lg [T][E] = W ri (W [E][n] F32, n a multiple of
+/// 4): a warp an expert, its row read once for the rows.  grid ceil(E / warps), block kThreads.
+__global__ void k_router_logits(const float* W, const float* ri, int n, int E, int T, float* lg) {
+    const int e = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32), lane = (int) threadIdx.x % 32;
+    if (e >= E) return;
+    const float4* we = reinterpret_cast<const float4*>(W + (size_t) e * n);
+    float s[kMaxT];
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) s[t] = 0.f;
+    for (int i = lane; i < n / 4; i += 32) {
+        const float4 w = we[i];
+#pragma unroll
+        for (int t = 0; t < kMaxT; ++t)
+            if (t < T) {
+                const float4 x = reinterpret_cast<const float4*>(ri + (size_t) t * n)[i];
+                s[t] += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
+            }
+    }
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t)
+        if (t < T) {
+            const float v = warp_sum(s[t]);
+            if (lane == 0) lg[(size_t) t * E + e] = v;
+        }
+}
+
+/// The routing of T rows from their logits lg [T][E]: one warp a row
+__global__ void k_route_rows(const float* lg, const float* dscale, int E, int K, int32_t* ids, float* wts) {
+    __shared__ float pr[kMaxExperts];
+    for (int e = (int) threadIdx.x; e < E; e += 32) pr[e] = lg[(size_t) blockIdx.x * E + e];
+    __syncwarp();
+    route_pick(pr, dscale, E, K, ids + (size_t) blockIdx.x * K, wts + (size_t) blockIdx.x * K);
+}
+
+/// A prompt chunk's entries (row t's pick k: entry t K + k) sorted by expert: their counts, then each expert's first
+/// sorted row (bounds, E + 1) and the most rows one has, then each entry's sorted row (inv), the entry and its token in
+/// that row (dst, src).  The order within an expert follows the atomics; every row's sums are its own.
+__global__ void k_route_count(const int32_t* ids, int n_ent, int32_t* cnt) {
+    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (e < n_ent) atomicAdd(&cnt[ids[e]], 1);
+}
+__global__ void k_route_scan(const int32_t* cnt, int E, int32_t* bounds, int32_t* cur, int32_t* max_rows) {
+    if (threadIdx.x != 0) return;
+    int at = 0, mx = 0;
+    for (int x = 0; x < E; ++x) {
+        bounds[x] = at;
+        cur[x] = at;
+        at += cnt[x];
+        mx = max(mx, cnt[x]);
+    }
+    bounds[E] = at;
+    *max_rows = mx;
+}
+__global__ void k_route_scatter(const int32_t* ids, int n_ent, int K, int32_t* cur, int32_t* dst, int32_t* src,
+                                int32_t* inv) {
+    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= n_ent) return;
+    const int r = atomicAdd(&cur[ids[e]], 1);
+    dst[r] = e;
+    src[r] = e / K;
+    inv[e] = r;
+}
+
+/// out[r] = gelu(gate) * up of rows [2 nf] (gate's nf values, then up's: the fused gate_up's GGUF rows) over `rows`
+__global__ void k_geglu_rows(const float* gu, float* out, int64_t rows, int nf) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nf) return;
+    const int64_t r = i / nf, j = i % nf;
+    out[i] = gu[r * 2 * nf + nf + j] * gelu_tanh(gu[r * 2 * nf + j]);
+}
+
+/// out[t] = the sum over k of entry t K + k's row times wts[t K + k], in pick order: the entry's row of `rows` (map:
+/// map[entry], the prompt's rows sorted by expert): one block a row
+__global__ void k_combine(const float* rows, const float* wts, const int32_t* map, int K, float* out, int n) {
     const int t = (int) blockIdx.x;
+    auto row = [&](int k) {
+        const int e = t * K + k;
+        return rows + (size_t) (map ? map[e] : e) * n;
+    };
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        float s = rows[((size_t) t * K) * n + i] * wts[(size_t) t * K];
-        for (int k = 1; k < K; ++k) s += rows[((size_t) t * K + k) * n + i] * wts[(size_t) t * K + k];
+        float s = row(0)[i] * wts[(size_t) t * K];
+        for (int k = 1; k < K; ++k) s += row(k)[i] * wts[(size_t) t * K + k];
         out[(size_t) t * n + i] = s;
     }
 }

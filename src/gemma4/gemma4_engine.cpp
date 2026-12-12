@@ -13,19 +13,36 @@ namespace lamina::gemma4 {
 using lamina::core::dalloc;
 using lamina::core::dzero;
 
-void Engine::init(Model& model, int64_t max_ctx) {
+/// Every matrix of the model on MMQ: its format covered and its rows within the card's tiles (else a prompt chunk's
+/// products stay on the MMVQ, in pieces of kMaxT rows)
+bool mmq_takes(const Model& m) {
+    if (!MMQ::built()) return false;
+    auto ok = [](const Mat& w) { return w.d == nullptr || (MMQ::supported(w.type) && MMQ::fits(w.type, w.n_out)); };
+    for (const Layer& L : m.layers) {
+        for (const Mat* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down})
+            if (!ok(*w)) return false;
+        if (L.experts != nullptr && !(MMQ::supported(L.gl.gu_type) && MMQ::supported(L.gl.d_type) &&
+                                      MMQ::fits(L.gl.gu_type, 2 * m.g.n_ff_exp) && MMQ::fits(L.gl.d_type, m.g.n_embd)))
+            return false;
+    }
+    return true;
+}
+
+void Engine::init(Model& model, int64_t max_ctx, int prefill) {
     m = &model;
     const Geometry& g = m->g;
     st = lamina::core::stream_new();
+    tmax = std::max(kMaxT, prefill);
     ctx = std::max<int64_t>(kChunkCells, (max_ctx + kChunkCells - 1) / kChunkCells * kChunkCells);
     ring = g.n_swa + kMaxT;
     chunks_full = (int) (ctx / kChunkCells);
     chunks_swa = (int) ((ring + kChunkCells - 1) / kChunkCells) + 1;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
-    size_t q_w = 0, kv_w = 0, ff = 0, hd_most = 0;
+    size_t q_w = 0, kv_w = 0, kv_swa = 0, ff = 0, hd_most = 0;
     for (const Layer& L : m->layers) {
         q_w = std::max(q_w, (size_t) L.n_head * L.hd);
         kv_w = std::max(kv_w, (size_t) L.n_kv * L.hd);
+        if (!L.full) kv_swa = std::max(kv_swa, (size_t) L.n_kv * L.hd);
         ff = std::max(ff, (size_t) L.gate.n_out);
         hd_most = std::max(hd_most, (size_t) L.hd);
     }
@@ -45,8 +62,8 @@ void Engine::init(Model& model, int64_t max_ctx) {
     fu = dzero<float>(T * ff);
     hlast = dzero<float>(N);
     logits = dzero<float>((size_t) kMaxT * g.n_vocab);
-    const int max_in = (int) std::max({N * 2, q_w, ff});
-    CK(lamina::core::dmalloc(&xq, K::native_q8_1_bytes(max_in, (int) T)));
+    const int max_in = (int) std::max({N * 2, q_w, ff});                   // (the drafter's input: two rows' width)
+    CK(lamina::core::dmalloc(&xq, K::native_q8_1_bytes(max_in, 1) * T));   // (a chunk's rows on the MMVQ too)
     tok_pos = dzero<int32_t>(T + 1);
     pos0 = tok_pos;
     tok = tok_pos + 1;
@@ -54,6 +71,7 @@ void Engine::init(Model& model, int64_t max_ctx) {
     CK(lamina::core::hmalloc(&hpin, (T + 1) * 4, cudaHostAllocDefault));
     argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
     if (g.moe()) {
+        lg_r = dzero<float>(T * (size_t) g.n_expert);
         erows = dzero<float>(T * Kp * N);
         ewts = dzero<float>(T * Kp);
         ids = dzero<int32_t>(T * Kp);
@@ -62,7 +80,38 @@ void Engine::init(Model& model, int64_t max_ctx) {
         n_groups = dzero<int32_t>(1);
         ent_dst = dzero<int32_t>(T * Kp);
         ent_tok = dzero<int32_t>(T * Kp);
-        CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), g.n_ff_exp)));
+        CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
+    }
+    if (tmax > kMaxT) {   // a prompt chunk's: the window layers' own K and V, MMQ's images and the experts' rows
+        sk = dzero<__half>(T * kv_swa);
+        sv = dzero<__half>(T * kv_swa);
+        use_mmq = mmq_takes(*m);
+        const size_t FE = (size_t) g.n_ff_exp, ne = T * Kp;
+        if (use_mmq) {
+            mctx = std::make_unique<MMQ::Context>();
+            CK(lamina::core::dmalloc(&mq_x, std::max(MMQ::q8_bytes((int64_t) T, max_in),
+                                                     g.moe() ? MMQ::q8_bytes((int64_t) ne, (int64_t) N) : 0)));
+        }
+        if (use_mmq && g.moe()) {
+            const int E = (int) g.n_expert;
+            rcnt = dzero<int32_t>((size_t) E);
+            rcur = dzero<int32_t>((size_t) E);
+            rbounds = dzero<int32_t>((size_t) E + 1);
+            rmax = dzero<int32_t>(1);
+            ident_rows = MMQ::ids_table_rows((int64_t) ne);
+            ident = dzero<int32_t>((size_t) ident_rows);
+            rinv = dzero<int32_t>(ne);
+            CK(lamina::core::hmalloc(&hroute, ((size_t) E + 2) * 4, cudaHostAllocDefault));
+            mq_gu = dzero<float>(ne * 2 * FE);
+            mq_h = dzero<float>(ne * FE);
+            CK(lamina::core::dmalloc(&mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE)));
+            gscr.bytes = K::gemm_scratch_bytes((int64_t) T, E);
+            if (gscr.bytes > 0) gscr.p = dzero<uint8_t>(gscr.bytes);
+            CK(cudaDeviceSynchronize());   // (ident's memset, on the legacy stream, before the iota on st)
+            MMQ::iota(ident, ident_rows, st);
+        }
+        std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
+                     use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)");
     }
     // the decode attention's partials: a window's rows' heads over the most chunks
     const size_t parts = (size_t) kMaxT * g.n_head * std::max(chunks_full, chunks_swa);

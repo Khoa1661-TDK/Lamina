@@ -290,10 +290,12 @@ struct Serve {
 };
 
 // ------------------------------------------------------------------------------------------------ the command line
+constexpr int kPrefillRows = 1024;   // --prefill's default: the rows a prompt chunk takes
+
 struct Args {
     std::string model, tokens, force, dump_full, emb_file, drafter, drafter_flag = lamina::kDrafterFlag;
     int64_t max_ctx = 32768;
-    int n_gen = 64, drafts = 0;
+    int n_gen = 64, drafts = 0, prefill = kPrefillRows;
     bool serve = false, graphs = true, vision = false;
     lamina::core::CacheOptions copt;
 };
@@ -322,6 +324,7 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--dump-full-logits") o.dump_full = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--no-graph") o.graphs = false;
+        else if (a == "--prefill") o.prefill = std::max(0, std::atoi(next()));
         else if (a == "--vision") o.vision = true;
         else if (a == "--emb") o.emb_file = next();
         else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
@@ -452,7 +455,7 @@ int run_engine(int argc, char** argv, bool check_only) {
                      "lamina: the model's vocabulary has no <|image|> token, so --vision has no cells to fill\n");
         return 2;
     }
-    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx));
+    E.init(m, std::min<int64_t>(o.max_ctx, m.g.n_ctx), o.prefill);
     E.drafts = m.drafter.on ? o.drafts : 0;
     if (o.serve) {
         Serve sv(E, o.copt);

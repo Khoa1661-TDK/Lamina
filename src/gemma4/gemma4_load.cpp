@@ -99,7 +99,9 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err
     const uint8_t* gu = L.host(p + "ffn_gate_up_exps.weight");
     const uint8_t* dn = L.host(p + "ffn_down_exps.weight");
     const size_t gu_bytes = y.gl.down_off, dn_bytes = y.gl.bytes - y.gl.down_off;
-    y.experts = L.arena.take((uint64_t) g.n_expert * y.stride);
+    // (MMQ's k loop reads past the last expert's down rows: zeros there, as after every weight)
+    y.experts = L.arena.take((uint64_t) g.n_expert * y.stride + lamina::kWeightPad);
+    CK(cudaMemset(y.experts + (size_t) g.n_expert * y.stride, 0, lamina::kWeightPad));
     L.bytes += (uint64_t) g.n_expert * y.stride;
     return lamina::core::upload_filled(
         y.experts, (size_t) g.n_expert, y.stride,
