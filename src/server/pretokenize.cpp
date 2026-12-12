@@ -302,10 +302,22 @@ std::optional<PreTokenizer> pre_tokenizer(std::string_view pre) {
     if (pre == "qwen35" || pre == "qwen2" || pre == "qwen3" || pre == "qwen4") return PreTokenizer::Qwen35;
     if (pre == "hy_v4") return PreTokenizer::HyV4;
     if (pre == "inkling2") return PreTokenizer::Gpt4o;
+    if (pre == "gemma4") return PreTokenizer::Lines;
     return std::nullopt;
 }
 
 std::vector<std::string_view> pretokenize(PreTokenizer kind, std::string_view text) {
+    if (kind == PreTokenizer::Lines) {   // a line break is one byte of its own in UTF-8: no decoding
+        std::vector<std::string_view> out;
+        for (size_t a = 0; a < text.size();) {
+            const bool breaks = text[a] == '\n';
+            size_t b = a + 1;
+            while (b < text.size() && (text[b] == '\n') == breaks) ++b;
+            out.push_back(text.substr(a, b - a));
+            a = b;
+        }
+        return out;
+    }
     const Text t = decode(text);
     Cuts cuts;
     switch (kind) {
@@ -316,6 +328,7 @@ std::vector<std::string_view> pretokenize(PreTokenizer kind, std::string_view te
             cuts = regex_pass(t, cuts, match_hy4_words);
             break;
         case PreTokenizer::Gpt4o: cuts = regex_pass(t, Cuts{0, t.size()}, match_gpt4o); break;
+        case PreTokenizer::Lines: break;   // (above)
     }
     std::vector<std::string_view> out;
     out.reserve(cuts.size());

@@ -81,6 +81,25 @@ FILE* open_utf8(const std::string& path) {
 
 constexpr size_t kHeapMin = 64;   // longer words merge through a heap (same order as the scan)
 constexpr size_t kPieceCacheMax = 200000;
+constexpr size_t kPieceCacheBytes = 64u << 20;   // (Gemma 4's pieces are whole lines)
+
+constexpr std::string_view kSpaceMark = "\xE2\x96\x81";   // U+2581, Gemma 4's space
+constexpr int32_t kTypeByte = 6;                          // GGUF token type BYTE: <0xNN>
+
+/// the bytes of a UTF-8 character by its first byte (valid text)
+size_t utf8_len(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : 4; }
+
+/// text with every `from` replaced by `to`
+std::string replace_all(std::string_view text, std::string_view from, std::string_view to) {
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    for (size_t at = text.find(from); at != std::string_view::npos; at = text.find(from, pos)) {
+        out.append(text.substr(pos, at - pos)).append(to);
+        pos = at + from.size();
+    }
+    return out.append(text.substr(pos));
+}
 
 }   // namespace
 
@@ -103,12 +122,14 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     };
     const int64_t kt = key("tokenizer.ggml.tokens"), km = key("tokenizer.ggml.merges");
     if (kt < 0 || km < 0) throw std::runtime_error(path + " carries no tokenizer (tokenizer.ggml.tokens / merges)");
-    if (str("tokenizer.ggml.model") != "gpt2")
-        throw std::runtime_error(path + ": expected a byte-level BPE tokenizer (model 'gpt2'), got '" +
-                                 str("tokenizer.ggml.model") + "'");
+    const std::string model = str("tokenizer.ggml.model");
+    if (model != "gpt2" && model != "gemma4")
+        throw std::runtime_error(path + ": expected a byte-level BPE tokenizer (model 'gpt2') or Gemma 4's, got '" +
+                                 model + "'");
     auto t = std::make_unique<Tokenizer>();
+    t->chars_ = model == "gemma4";
     t->pre = str("tokenizer.ggml.pre");
-    if (t->pre.empty()) t->pre = "qwen35";
+    if (t->pre.empty()) t->pre = t->chars_ ? "gemma4" : "qwen35";
     const std::optional<PreTokenizer> split = pre_tokenizer(t->pre);
     if (!split) throw std::runtime_error(path + ": the pre-tokenizer '" + t->pre + "' is not one this server runs");
     t->split_ = *split;
@@ -151,6 +172,18 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         types.assign(d, d + n_tok);
     }
 
+    if (const int64_t ks = key("tokenizer.ggml.suppress_tokens");
+        ks >= 0 && gguf_get_kv_type(g, ks) == GGUF_TYPE_ARRAY && gguf_get_arr_type(g, ks) == GGUF_TYPE_INT32) {
+        const int32_t* d = (const int32_t*) gguf_get_arr_data(g, ks);
+        for (size_t i = 0, n = gguf_get_arr_n(g, ks); i < n; ++i)
+            if (d[i] >= 0 && (size_t) d[i] < n_tok) t->suppress.push_back(d[i]);
+    }
+    if (t->chars_) {
+        t->chars_vocab(texts, types);
+        t->merges_from(g, km, ids);
+        return t;
+    }
+
     // each token's bytes; a literal (types 3 and 4) is its text as written
     t->bytes_.resize(n_tok);
     // llama.cpp's ignore_merges, set for inkling2 and qwen4: a piece whose text in the byte alphabet is a token's is
@@ -158,13 +191,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     const bool whole_pieces = t->pre == "inkling2" || t->pre == "qwen4";
     std::string raw;
     for (size_t i = 0; i < n_tok; ++i) {
-        if (types[i] == 3 || types[i] == 4) {
-            t->literal_ids_.emplace(texts[i], (int32_t) i);
-            t->literal_texts_.push_back(texts[i]);
-            if (types[i] == 3) t->control_.push_back(texts[i]);
-            if (!texts[i].empty()) t->lits_.push_back({(int32_t) i, texts[i], types[i] == 4});
-            t->max_special_len_ = std::max(t->max_special_len_, texts[i].size());
-        }
+        if (types[i] == 3 || types[i] == 4) t->add_literal((int32_t) i, texts[i], types[i]);
         // a literal's text is in the byte alphabet as well (ASCII), so its bytes come the same way
         const bool decoded = alphabet_to_bytes(texts[i], raw);
         if (!decoded) {
@@ -174,11 +201,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         t->bytes_[i] = raw;
         if (whole_pieces && decoded && !raw.empty()) t->whole_.emplace(t->bytes_[i], (int32_t) i);
     }
-    for (uint32_t k = 0; k < (uint32_t) t->lits_.size(); ++k)
-        t->by_first_[(unsigned char) t->lits_[k].text[0]].push_back(k);
-    for (auto& v : t->by_first_)
-        std::stable_sort(v.begin(), v.end(),
-                         [&](uint32_t a, uint32_t b) { return t->lits_[a].text.size() > t->lits_[b].text.size(); });
+    t->index_literals();
 
     const std::array<uint32_t, 256> b2u = byte_to_unicode();
     for (int b = 0; b < 256; ++b) {
@@ -188,9 +211,59 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         if (it == ids.end()) throw std::runtime_error("the vocabulary lacks the byte token of " + std::to_string(b));
         t->byte_token_[b] = it->second;
     }
+    t->merges_from(g, km, ids);
+    return t;
+}
 
+void Tokenizer::add_literal(int32_t id, const std::string& text, int32_t type) {
+    literal_ids_.emplace(text, id);
+    literal_texts_.push_back(text);
+    if (type == 3) control_.push_back(text);
+    if (!text.empty()) lits_.push_back({id, text, type == 4});
+    max_special_len_ = std::max(max_special_len_, text.size());
+}
+
+void Tokenizer::index_literals() {
+    for (uint32_t k = 0; k < (uint32_t) lits_.size(); ++k) by_first_[(unsigned char) lits_[k].text[0]].push_back(k);
+    for (auto& v : by_first_)
+        std::stable_sort(v.begin(), v.end(),
+                         [&](uint32_t a, uint32_t b) { return lits_[a].text.size() > lits_[b].text.size(); });
+}
+
+void Tokenizer::chars_vocab(const std::vector<std::string>& texts, const std::vector<int32_t>& types) {
+    // a literal is its text, a byte token <0xNN> the byte, any other token its text with U+2581 as a space
+    bytes_.resize(texts.size());
+    std::array<bool, 256> have{};
+    for (size_t i = 0; i < texts.size(); ++i) {
+        const std::string& s = texts[i];
+        if (types[i] == 3 || types[i] == 4) {
+            add_literal((int32_t) i, s, types[i]);
+            bytes_[i] = s;
+            continue;
+        }
+        unsigned b = 0;
+        if (types[i] == kTypeByte && s.size() == 6 && std::sscanf(s.c_str(), "<0x%2X>", &b) == 1 && b < 256) {
+            bytes_[i] = std::string(1, (char) b);
+            byte_token_[b] = (int32_t) i;
+            have[b] = true;
+            continue;
+        }
+        bytes_[i] = replace_all(s, kSpaceMark, " ");
+        const bool breaks = !s.empty() && s.find_first_not_of('\n') == std::string::npos;
+        if (breaks || (!s.empty() && utf8_len((unsigned char) s[0]) == s.size())) symbol_ids_.emplace(s, (int32_t) i);
+    }
+    for (int b = 0; b < 256; ++b)
+        if (!have[b]) {
+            char name[8];
+            std::snprintf(name, sizeof name, "<0x%02X>", b);
+            throw std::runtime_error(std::string("the vocabulary lacks the byte token ") + name);
+        }
+    index_literals();
+}
+
+void Tokenizer::merges_from(gguf_context* g, int64_t km, const std::unordered_map<std::string, int32_t>& ids) {
     const size_t n_merge = gguf_get_arr_n(g, km);
-    t->merges_.reserve(n_merge * 2);
+    merges_.reserve(n_merge * 2);
     for (size_t i = 0; i < n_merge; ++i) {
         const std::string m = gguf_get_arr_str(g, km, i);
         const size_t sp = m.find(' ');
@@ -203,9 +276,8 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         if (c == ids.end())
             throw std::runtime_error("merge " + std::to_string(i) + " makes a token outside the vocabulary: " + m);
         const uint64_t k = ((uint64_t) (uint32_t) a->second << 32) | (uint32_t) b->second;
-        t->merges_.emplace(k, std::make_pair((int32_t) i, c->second));   // the first (lowest) rank of a pair stays
+        merges_.emplace(k, std::make_pair((int32_t) i, c->second));   // the first (lowest) rank of a pair stays
     }
-    return t;
 }
 
 void Tokenizer::set_chat_template(std::string source) {
@@ -226,9 +298,30 @@ const std::string& Tokenizer::token_bytes(int32_t id) const {
 }
 
 void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
-    const size_t n = piece.size();
-    std::vector<int32_t> parts(n);
-    for (size_t i = 0; i < n; ++i) parts[i] = byte_token_[(unsigned char) piece[i]];
+    // the symbols: each byte's token, or (chars_) each character's, a character outside the vocabulary a negative
+    // mark of its offset, which no merge takes and which ends as its bytes' tokens
+    std::vector<int32_t> parts;
+    parts.reserve(piece.size());
+    if (!chars_) {
+        for (const char c : piece) parts.push_back(byte_token_[(unsigned char) c]);
+    } else {
+        for (size_t i = 0; i < piece.size();) {
+            const size_t len = utf8_len((unsigned char) piece[i]);
+            const auto it = symbol_ids_.find(piece.substr(i, len));
+            parts.push_back(it != symbol_ids_.end() ? it->second : -1 - (int32_t) i);
+            i += len;
+        }
+    }
+    auto emit = [&](int32_t v) {
+        if (v >= 0) {
+            out.push_back(v);
+            return;
+        }
+        const size_t at = (size_t) (-1 - v);
+        for (size_t k = at, e = at + utf8_len((unsigned char) piece[at]); k < e; ++k)
+            out.push_back(byte_token_[(unsigned char) piece[k]]);
+    };
+    const size_t n = parts.size();
     auto merge_of = [&](int32_t a, int32_t b) -> const std::pair<int32_t, int32_t>* {
         const auto it = merges_.find(((uint64_t) (uint32_t) a << 32) | (uint32_t) b);
         return it == merges_.end() ? nullptr : &it->second;
@@ -250,7 +343,7 @@ void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
             parts[best] = best_id;
             parts.erase(parts.begin() + (ptrdiff_t) best + 1);
         }
-        out.insert(out.end(), parts.begin(), parts.end());
+        for (const int32_t v : parts) emit(v);
         return;
     }
     // the same merges in the same order: a linked list of the symbols and a heap of (rank, position) pairs, a popped
@@ -291,15 +384,30 @@ void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
                 heap.push({m->first, p, parts[(size_t) p], parts[(size_t) i]});
     }
     for (size_t i = 0; i < n; ++i)
-        if (!gone[i]) out.push_back(parts[i]);
+        if (!gone[i]) emit(parts[i]);
+}
+
+std::vector<int32_t> Tokenizer::piece_ids(const std::string& piece) const {
+    if (chars_) {
+        if (piece.find_first_not_of('\n') == std::string::npos)
+            if (const auto it = symbol_ids_.find(piece); it != symbol_ids_.end()) return {it->second};
+    } else if (const auto w = whole_.find(piece); w != whole_.end()) {
+        return {w->second};
+    }
+    std::vector<int32_t> got;
+    bpe(piece, got);
+    return got;
 }
 
 void Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out) const {
     if (text.empty()) return;
     // an invalid UTF-8 byte is U+FFFD's bytes, as llama.cpp's tokenizer reads it
     const std::optional<std::string> fixed = replace_invalid_utf8(text);
+    std::string_view src = fixed ? std::string_view(*fixed) : text;
+    const std::string escaped = chars_ ? replace_all(src, " ", kSpaceMark) : std::string();
+    if (chars_) src = escaped;
     // a piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
-    for (const std::string_view view : pretokenize(split_, fixed ? std::string_view(*fixed) : text)) {
+    for (const std::string_view view : pretokenize(split_, src)) {
         const std::string piece(view);
         {
             std::lock_guard<std::mutex> lk(cache_mu_);
@@ -309,12 +417,13 @@ void Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out) c
                 continue;
             }
         }
-        std::vector<int32_t> got;
-        if (const auto w = whole_.find(piece); w != whole_.end()) got.push_back(w->second);
-        else bpe(piece, got);
+        std::vector<int32_t> got = piece_ids(piece);
         out.insert(out.end(), got.begin(), got.end());
         std::lock_guard<std::mutex> lk(cache_mu_);
-        if (piece_cache_.size() < kPieceCacheMax) piece_cache_.emplace(piece, std::move(got));
+        if (piece_cache_.size() < kPieceCacheMax && piece_cache_bytes_ + piece.size() <= kPieceCacheBytes) {
+            piece_cache_bytes_ += piece.size();
+            piece_cache_.emplace(piece, std::move(got));
+        }
     }
 }
 

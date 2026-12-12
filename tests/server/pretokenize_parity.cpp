@@ -38,7 +38,7 @@ namespace {
 
 // llama-vocab.cpp's expressions for the pre-tokenizers (qwen35: LLAMA_VOCAB_PRE_TYPE_QWEN35; hy_v4: _HY_V4, three
 // in turn; inkling2: _GPT4O as llama.cpp writes it since it reads Inkling 2, \p{M} in its lookaheads, which an
-// earlier llama.cpp's lacks: the expression is passed to its unicode_regex_split as written here)
+// earlier llama.cpp's lacks: the expression is passed to its unicode_regex_split as written here; gemma4: _GEMMA4)
 const char* kQwen35Regex =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s"
     "\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
@@ -51,6 +51,7 @@ const char* kGpt4oRegex =
     "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL]"
     "[lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'"
     "[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const char* kLinesRegex = "[^\\n]+|[\\n]+";
 
 struct Kind {
     PreTokenizer kind;
@@ -63,6 +64,7 @@ const std::vector<Kind>& kinds() {
         {PreTokenizer::Qwen35, "qwen35", {kQwen35Regex}},
         {PreTokenizer::HyV4, "hy_v4", {std::begin(kHyV4Regex), std::end(kHyV4Regex)}},
         {PreTokenizer::Gpt4o, "inkling2", {kGpt4oRegex}},
+        {PreTokenizer::Lines, "gemma4", {kLinesRegex}},
     };
     return k;
 }
@@ -188,6 +190,8 @@ const std::vector<Case>& cases() {
          {"\xCC\x81", "A"}},
         {P::Gpt4o, "ÀB", {"À", "B"}},
         {P::Gpt4o, "a  b", {"a", " ", " b"}},
+        {P::Lines, "a b\n\nc\r\n", {"a b", "\n\n", "c\r", "\n"}},
+        {P::Lines, "\n\xF0\x9F\xA6\x99 x", {"\n", "\xF0\x9F\xA6\x99 x"}},
     };
     return c;
 }

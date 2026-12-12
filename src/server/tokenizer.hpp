@@ -1,10 +1,13 @@
-// src/server/tokenizer.hpp - the model's tokenizer, from its GGUF: byte-level BPE after the model's pre-tokenizer.
+// src/server/tokenizer.hpp - the model's tokenizer, from its GGUF: byte-level BPE after the model's pre-tokenizer, or
+// Gemma 4's BPE over characters.
 //
 // A port of tools/lamina_tokenizer.py (checked against llama.cpp's tokenizer as its oracle): the pre-tokenizer splits
 // as llama.cpp's does (pretokenize.hpp), the merges are applied lowest rank first (for inkling2 and qwen4 a piece that
 // is a token is that token, as llama.cpp's ignore_merges has it, where the merges would build it of others), and the
 // literals (GGUF token types 3 CONTROL and 4 USER_DEFINED) are matched on the raw text first: type 4 always, type 3
-// with parse_special. Text positions are byte offsets into UTF-8 text.
+// with parse_special. Gemma 4's (tokenizer.ggml.model "gemma4"): a space is U+2581, a piece is a line or a run of line
+// breaks (a run that is a token is that token), its symbols are characters, and a character outside the vocabulary
+// is its bytes' <0xNN> tokens. Text positions are byte offsets into UTF-8 text.
 #pragma once
 
 #include "dialect.hpp"
@@ -20,6 +23,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+struct gguf_context;
 
 namespace lamina {
 
@@ -63,12 +68,19 @@ public:
     std::string chat_template;                    ///< tokenizer.chat_template
     std::string pre;                              ///< tokenizer.ggml.pre
     std::map<std::string, int64_t> special_ids;   ///< tokenizer.ggml.<name>_token_id
+    std::vector<int32_t> suppress;                ///< tokenizer.ggml.suppress_tokens: never sampled
     std::string architecture;                     ///< general.architecture
     int64_t embedding_length = 0;                 ///< <architecture>.embedding_length (0: none): family_key's
     ChatForm form;                                ///< the chat form the template's tags make (dialect.hpp)
 
 private:
+    void add_literal(int32_t id, const std::string& text, int32_t type);
+    void index_literals();   ///< by_first_ of lits_
+    void chars_vocab(const std::vector<std::string>& texts, const std::vector<int32_t>& types);
+    void merges_from(gguf_context* g, int64_t km, const std::unordered_map<std::string, int32_t>& ids);
     void encode_plain(std::string_view text, std::vector<int32_t>& out) const;
+    /// a piece's ids (cached by encode_plain): its symbols merged, a chars_ piece's run of line breaks whole
+    std::vector<int32_t> piece_ids(const std::string& piece) const;
     void bpe(const std::string& piece, std::vector<int32_t>& out) const;
 
     struct Literal {
@@ -83,6 +95,9 @@ private:
     std::array<std::vector<uint32_t>, 256> by_first_;                    ///< lits_ by their first byte, longest first
     std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> merges_;   ///< (left, right) -> (rank, merged id)
     std::array<int32_t, 256> byte_token_{};                              ///< a byte's single-symbol token
+    bool chars_ = false;   ///< Gemma 4's: symbols are characters, a space is U+2581 (the class comment)
+    /// chars_: each single-character token and each line-break run token by its text, a space as U+2581
+    std::unordered_map<std::string, int32_t> symbol_ids_;
     size_t max_special_len_ = 1;
     PreTokenizer split_ = PreTokenizer::Qwen35;   ///< `pre`'s
     /// inkling2's and qwen4's: each token's bytes (a view of bytes_) -> the token, which such a piece is without its
@@ -91,6 +106,7 @@ private:
 
     mutable std::mutex cache_mu_;
     mutable std::unordered_map<std::string, std::vector<int32_t>> piece_cache_;
+    mutable size_t piece_cache_bytes_ = 0;
 };
 
 /// UTF-8 decoding in pieces: complete characters out, a character split across pieces held until it completes, an

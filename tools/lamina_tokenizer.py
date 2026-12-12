@@ -69,15 +69,24 @@ QWEN35_PATTERN = (
 # the pattern above here (inkling2's own split, GPT-4o's, is the C++ port's: src/server/pretokenize.cpp)
 IGNORE_MERGES = ("qwen4", "inkling2")
 
-# The texts of the tokens an answer ends with besides the GGUF's eos and eot ids: Qwen's two, which its engine paths
-# stop on (llama.cpp's end-of-generation list holds both)
-END_TEXTS = ("<|endoftext|>", "<|im_end|>")
+# The texts of the tokens an answer ends with besides the GGUF's eos and eot ids, by tokenizer.ggml.model: Qwen's two,
+# which its engine paths stop on, and Gemma 4's three (llama.cpp's end-of-generation lists)
+END_TEXTS = {"gpt2": ("<|endoftext|>", "<|im_end|>"), "gemma4": ("<eos>", "<turn|>", "<|tool_response>")}
+
+# Gemma 4's tokenizer (tokenizer.ggml.model "gemma4", llama.cpp's LLAMA_VOCAB_PRE_TYPE_GEMMA4): a space is U+2581, a
+# piece is a line or a run of line breaks (a run that is a token is that token), its symbols are characters, and a
+# character outside the vocabulary is its bytes' <0xNN> tokens (type 6, BYTE)
+SPACE_MARK = "▁"
+LINES_PATTERN = r"[^\n]+|\n+"
+TYPE_BYTE = 6
 
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, model: str = "gpt2"):
         self.tokens = tokens
+        self.model = model
+        self.chars = model == "gemma4"   # Gemma 4's: symbols are characters (above)
         self.pre = pre
         self.token_types = token_types
         self.special_ids = special_ids or {}
@@ -96,7 +105,11 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(QWEN35_PATTERN)
+        self._re = regex.compile(LINES_PATTERN if self.chars else QWEN35_PATTERN)
+        # Gemma 4's byte fallback: byte b's <0xNN> token
+        self.byte_ids = {}
+        if self.chars:
+            self.byte_ids = {b: self.ids["<0x%02X>" % b] for b in range(256)}
         # llama.cpp's ignore_merges, which it sets for these two: a piece whose byte-mapped text is a token is that
         # token, the merges not run (they build some such tokens of others: Qwen4's "加拿大" of three)
         self.ignore_merges = pre in IGNORE_MERGES
@@ -148,13 +161,13 @@ class Tokenizer:
         if missing:
             raise ValueError("GGUF is missing %s; it does not carry a tokenizer" % ", ".join(missing))
         model = md.get("tokenizer.ggml.model")
-        if model != "gpt2":
-            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
+        if model not in END_TEXTS:
+            raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2') or Gemma 4's, got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   md.get("tokenizer.ggml.pre", "gemma4" if model == "gemma4" else "qwen35"), special, model)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -234,9 +247,15 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
+        if self.chars:
+            text = text.replace(" ", SPACE_MARK)
         for piece in self._re.findall(text):
             got = cache.get(piece)
-            if got is None:
+            if got is None and self.chars:
+                got = self._chars_piece(piece)
+                if len(cache) < self.PIECE_CACHE_MAX:
+                    cache[piece] = got
+            elif got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 whole = self.ids.get(mapped) if self.ignore_merges else None
                 got = [] if whole is None else [whole]
@@ -248,6 +267,18 @@ class Tokenizer:
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
+        return out
+
+    def _chars_piece(self, piece: str) -> list[int]:
+        """Gemma 4's ids of a piece: a run of line breaks that is a token whole, else its characters merged (every merge
+        joins two tokens, so a character outside the vocabulary never merges) and such a character as its bytes"""
+        whole = self.ids.get(piece) if piece.strip("\n") == "" else None
+        if whole is not None:
+            return [whole]
+        out = []
+        for sym in self._bpe(piece):
+            i = self.ids.get(sym)
+            out.extend([i] if i is not None else [self.byte_ids[b] for b in sym.encode("utf-8")])
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
@@ -314,7 +345,7 @@ class Tokenizer:
         """The ids an answer ends with: the GGUF's eos and eot tokens, and the tokens whose text is in END_TEXTS."""
         ids = {self.special_ids[k] for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id")
                if k in self.special_ids}
-        return frozenset(ids | {self.ids[t] for t in END_TEXTS if t in self.ids})
+        return frozenset(ids | {self.ids[t] for t in END_TEXTS[self.model] if t in self.ids})
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
@@ -323,6 +354,8 @@ class Tokenizer:
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
+            if self.chars:
+                return cache.setdefault(i, self._chars_bytes(i))
             raw = bytearray()
             for ch in self.tokens[i]:
                 v = UNICODE_TO_BYTE.get(ch)
@@ -331,6 +364,14 @@ class Tokenizer:
                 raw.append(v)
             b = cache[i] = bytes(raw)
         return b
+
+    def _chars_bytes(self, i: int) -> bytes:
+        """Gemma 4's token bytes: a literal its text, a byte token its byte, any other its text with spaces"""
+        text = self.tokens[i]
+        ty = self.token_types[i] if self.token_types else 1
+        if ty == TYPE_BYTE:
+            return bytes([int(text[3:5], 16)])
+        return (text if ty in (3, 4) else text.replace(SPACE_MARK, " ")).encode("utf-8")
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
