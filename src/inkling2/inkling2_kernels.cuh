@@ -285,8 +285,8 @@ template <bool OUT> __global__ void __launch_bounds__(kTB) carry_kernel(CarryIn 
 // ---------------------------------------------------------------------------------------------- norms
 /// y = x rsqrt(mean(x^2) + eps) w, and its q8_1 image (N / 32 blocks) where q is not null; n inputs a launch.  il:
 /// the image's blocks interleaved (q8_1_il16.hpp), as the experts' NVFP4 kernels read them.  bm, pm,
-/// dl (with q, not with il): the rows as the columns of native_quantize_q8_1_il's copy too (native_q8_1_il_view), cp
-/// its columns' pitch - what the products of several columns read.
+/// dl, sl (with q, not with il): the rows as the columns of native_quantize_q8_1_il's copy too (native_q8_1_il_view),
+/// cp its columns' pitch - what the products of several columns read.
 struct NormIn {
     const float* x[3];
     const float* w[3];
@@ -295,6 +295,7 @@ struct NormIn {
     int* bm[3];
     int* pm[3];
     float* dl[3];
+    float* sl[3];
     int n, N, cp;
     float eps;
     bool il;
@@ -349,7 +350,10 @@ __device__ __forceinline__ void norm_do(const NormIn& a, int t, int c, float4 x)
     if ((i4 & 7) == 0) {
         const half2 ds = q8_1_ds(d, sum_q);
         q->ds = ds;
-        if (float* const dl = at3(a.dl, c)) dl[(size_t) (i4 / 8) * a.cp + t] = __low2float(ds);
+        if (float* const dl = at3(a.dl, c)) {
+            dl[(size_t) (i4 / 8) * a.cp + t] = __low2float(ds);
+            at3(a.sl, c)[(size_t) (i4 / 8) * a.cp + t] = __high2float(ds);
+        }
     }
 }
 /// A block a row and an input; a thread four values, eight threads a q8_1 block.

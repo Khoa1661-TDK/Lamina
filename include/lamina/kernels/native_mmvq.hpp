@@ -75,7 +75,8 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
 // 2..8 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns), 4 (3-4) or 8 (5-8), the columns from ncols to CP never written (their products never stored);
 // nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
-// pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
+// pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds), float
+// s[nb][CP] (its sum, __high2float of ds: Q4_0's dot reads it).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
 static_assert(native_q8_1_il_cp(kMmvqMaxCols) >= kMmvqMaxCols, "the interleaved copy holds a window's columns");
 /// The copy's alignment: its readers load 8 and 16 bytes at a time
@@ -87,12 +88,13 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
 // native_quantize_q8_1_il's x_il for the same values.
 void native_q8_1_il_from(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
 // The copy's parts in a buffer of native_q8_1_il_bytes, for a kernel that writes the copy beside its own q8_1 image:
-// column c's int p (4 values) of block b at bm[(8 b + p) cp + c] and pm[(p nb + b) cp + c], the block's scale at
-// d[b cp + c] (the float of the image's half); cp = native_q8_1_il_cp(ncols), nb = n_in / 32.
+// column c's int p (4 values) of block b at bm[(8 b + p) cp + c] and pm[(p nb + b) cp + c], the block's scale and sum
+// at d[b cp + c] and s[b cp + c] (the floats of the image's halves); cp = native_q8_1_il_cp(ncols), nb = n_in / 32.
 struct Q81IlView {
     int* bm;
     int* pm;
     float* d;
+    float* s;
 };
 Q81IlView native_q8_1_il_view(void* x_il, int n_in, int ncols);
 // Where a kernel writes its output rows as q8_1 beside their floats (q8_1_il.cuh's writers): column c's block b at
@@ -103,16 +105,16 @@ struct Q81Out {
     Q81IlView il{};
     int cp = 0, nb = 0;
 };
-static_assert(sizeof(Q81Out) == 4 * sizeof(void*) + 2 * sizeof(int),
+static_assert(sizeof(Q81Out) == 5 * sizeof(void*) + 2 * sizeof(int),
               "Q81Out: no padding (a kernel argument a captured graph keeps)");
 // The image of ncols columns of n_in values at x_q8_1 (null: none), with x_il (null, or ncols 1: none) its copy
 Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // native_mmvq for 1 column (x_il unused) or 2..8 quantized by native_quantize_q8_1_il: with `tensor_cores`, the
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns
-// from the interleaved copy, where they are the faster on the RTX 3090 (a table by format, columns and rows: IQ4_XS,
-// Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, IQ3_S ones; an
-// RTX 50 its own rows a warp for IQ4_XS's 8192-12287), and native_mmvq otherwise.
+// from the interleaved copy, where they are the faster on the RTX 3090 (a table by format, columns and rows: Q4_0,
+// IQ4_XS, Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, IQ3_S ones;
+// an RTX 50 its own rows a warp for IQ4_XS's 8192-12287), and native_mmvq otherwise.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores = true);
 // Whether native_mmvq_il without the tensor cores runs a kernel of its own for that format, row count and column

@@ -884,13 +884,51 @@ struct IlQ80 {
         }
     }
 };
-template <typename I> struct IlLoad {
-    using W = typename I::F::W;
-    __device__ static W load(const typename I::F::Block* w, int kqs) { return I::F::load(w, kqs); }
+// Q4_0: as Q8_0's, the codes and scale once; the dot's sum term from the copy's sums
+struct IlQ40 {
+    using F = SmallTraits<block_q4_0, 4>;
+    static constexpr bool PM = false;
+    struct W {
+        int v[2];
+        float d;
+    };
+    __device__ static W load(const block_q4_0* __restrict__ w, int iqs) {
+        W r;
+        r.v[0] = get_int_b2(w->qs, iqs);
+        r.v[1] = get_int_b2(w->qs, iqs + 1);
+        r.d = w->d;
+        return r;
+    }
+    template <int NC, class X>
+    __device__ static void apply(const W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+        int u[2][2][NC];   // [int][low, high nibbles]
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            x.u(kby, iqs + i, u[i][0]);
+            x.u(kby, iqs + i + 4, u[i][1]);
+        }
+        float d8[NC], s8[NC];
+        x.scales(kby, d8);
+        x.sums(kby, s8);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int sumi = 0;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                sumi = LAMINA_DP4A((r.v[i] >> 0) & 0x0f0f0f0f, u[i][0][c], sumi);
+                sumi = LAMINA_DP4A((r.v[i] >> 4) & 0x0f0f0f0f, u[i][1][c], sumi);
+            }
+            const float d = r.d;
+            out[c] = d * (sumi * d8[c] - 4 * s8[c]);
+        }
+    }
 };
-template <> struct IlLoad<IlQ80> {
-    using W = IlQ80::W;
-    __device__ static W load(const block_q8_0* w, int kqs) { return IlQ80::load(w, kqs); }
+// A format's decoded weight block: its own `load` where the traits keep a pointer (SmallTraits), else the traits'
+template <typename I> struct IlLoad {
+    __device__ static auto load(const typename I::F::Block* w, int kqs) {
+        if constexpr (requires { I::load(w, kqs); }) return I::load(w, kqs);
+        else return I::F::load(w, kqs);
+    }
 };
 
 // A warp's R rows from row0 of a matrix of n_out rows (bpr blocks a row) against the NC columns x
@@ -914,7 +952,7 @@ __device__ __forceinline__ void il_group(const typename I::F::Block* __restrict_
 #pragma unroll
                 for (int i = 0; i < R; ++i) {
                     const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
-                    const typename IlLoad<I>::W wv = IlLoad<I>::load(w + std::size_t(row) * bpr + kbx, kqs);
+                    const auto wv = IlLoad<I>::load(w + std::size_t(row) * bpr + kbx, kqs);
                     float o[NC];
                     I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
 #pragma unroll
@@ -1013,20 +1051,24 @@ void launch_il_rows(int r, const void* weights, const void* x_q8_1, const void* 
 // native_quantize_q8_1_kernel plus the interleaved copy (native_mmvq.hpp): the same values in the same bytes
 __launch_bounds__(QUANT_THREADS, 1) __global__ void
 native_quantize_q8_1_il_kernel(const float* __restrict__ x, BlockQ8_1* __restrict__ y, int8_t* __restrict__ bm,
-                               int8_t* __restrict__ pm, float* __restrict__ dl, int n_in, int n_total, int cp) {
+                               int8_t* __restrict__ pm, float* __restrict__ dl, float* __restrict__ sl, int n_in,
+                               int n_total, int cp) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_total) return;   // n_in is a multiple of 32: only whole warps return.
     const int c = i / n_in, e = i - c * n_in, b = e / Q8K, p = (e % Q8K) / 4, nb = n_in / Q8K;
     const Q81Code code = q8_1_warp_block(x[i], [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
     bm[(std::size_t(b * 8 + p) * cp + c) * 4 + e % 4] = code.q;
     pm[(std::size_t(p * nb + b) * cp + c) * 4 + e % 4] = code.q;
-    if (e % Q8K == 0) dl[std::size_t(b) * cp + c] = __low2float(code.ds);
+    if (e % Q8K == 0) {
+        dl[std::size_t(b) * cp + c] = __low2float(code.ds);
+        sl[std::size_t(b) * cp + c] = __high2float(code.ds);
+    }
 }
 
 // The interleaved copy of a q8_1 image another kernel wrote,
 // as the kernel above lays it out: a thread an int (4 values)
 __global__ void native_q8_1_il_from_kernel(const BlockQ8_1* __restrict__ y, int* __restrict__ bm, int* __restrict__ pm,
-                                           float* __restrict__ dl, int nb, int n_ints, int cp) {
+                                           float* __restrict__ dl, float* __restrict__ sl, int nb, int n_ints, int cp) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_ints) return;
     const int blk = i / 8, p = i % 8;   // the q8_1 block (column c's block b at c * nb + b) and its int
@@ -1034,7 +1076,10 @@ __global__ void native_q8_1_il_from_kernel(const BlockQ8_1* __restrict__ y, int*
     const int v = reinterpret_cast<const int*>(y[blk].qs)[p];
     bm[std::size_t(b * 8 + p) * cp + c] = v;
     pm[std::size_t(p * nb + b) * cp + c] = v;
-    if (p == 0) dl[std::size_t(b) * cp + c] = __low2float(y[blk].ds);
+    if (p == 0) {
+        dl[std::size_t(b) * cp + c] = __low2float(y[blk].ds);
+        sl[std::size_t(b) * cp + c] = __high2float(y[blk].ds);
+    }
 }
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
@@ -1260,14 +1305,14 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
-    return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
+    return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + 2 * sizeof(float));
 }
 
 Q81IlView native_q8_1_il_view(void* x_il, int n_in, int ncols) {
     validate_shape(n_in, ncols);
     validate_il(x_il);
     const Q81IlParts p = q8_1_il_parts(x_il, n_in, ncols);
-    return {const_cast<int*>(p.bm), const_cast<int*>(p.pm), const_cast<float*>(p.d)};
+    return {const_cast<int*>(p.bm), const_cast<int*>(p.pm), const_cast<float*>(p.d), const_cast<float*>(p.s)};
 }
 
 Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols) {
@@ -1295,7 +1340,7 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     native_quantize_q8_1_il_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
         x, static_cast<BlockQ8_1*>(x_q8_1), reinterpret_cast<int8_t*>(il.bm), reinterpret_cast<int8_t*>(il.pm), il.d,
-        n_in, n_total, native_q8_1_il_cp(ncols));
+        il.s, n_in, n_total, native_q8_1_il_cp(ncols));
     launch_check();
 }
 
@@ -1308,36 +1353,39 @@ void native_q8_1_il_from(const void* x_q8_1, void* x_il, int n_in, int ncols, vo
     const int n_ints = n_in / 4 * ncols;
     const unsigned blocks = unsigned((n_ints + QUANT_THREADS - 1) / QUANT_THREADS);
     native_q8_1_il_from_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const BlockQ8_1*>(x_q8_1), il.bm, il.pm, il.d, n_in / Q8K, n_ints, native_q8_1_il_cp(ncols));
+        static_cast<const BlockQ8_1*>(x_q8_1), il.bm, il.pm, il.d, il.s, n_in / Q8K, n_ints, native_q8_1_il_cp(ncols));
     launch_check();
 }
 
 namespace {
-// Rows a warp at 1-4 columns ([ncols - 1]) by the row count, in classes around the model's shapes: below 2048 (the
-// shared expert's 640, the keys' 512), 4096 (the output projections' 2560), 8192 (the gate projection's 6144), 12288
-// (qkv's 10240), and more (the queries' 12288, the head's); 0: native_mmvq's kernels, which spread a row over four
-// warps (IQ3_S's decode the weights once a column).  The fastest in the verify window on the RTX 3090
-// (the kernels alone, CUPTI traces beside the other branches); 5-8 columns take 2 rows from 2048.  An RTX 50 takes
-// IQ4_XS's 8192-12287 rows at 4 columns two a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench),
-// where the 3090 keeps one (22.9-23.4 against 24.3-24.9).
+// Rows a warp at 1-4 columns ([ncols - 1]) and at 5-8 ([4]) by the row count, in classes around the model's shapes:
+// below 2048 (the shared expert's 640, the keys' 512), 4096 (the output projections' 2560), 8192 (the gate projection's
+// 6144), 12288 (qkv's 10240), and more (the queries' 12288, the head's); 0: native_mmvq's kernels, which spread a row
+// over four warps (IQ3_S's decode the weights once a column).  The fastest in the verify window on the RTX 3090 (the
+// kernels alone, CUPTI traces beside the other branches).  An RTX 50 takes IQ4_XS's 8192-12287 rows at 4 columns two
+// a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench), where the 3090 keeps one (22.9-23.4
+// against 24.3-24.9).  Q4_0's from Gemma 4's shapes: 4 rows a warp up to 15-43% faster at 3-8 columns, 2 rows at 2-3
+// columns where 2048-2815 rows (its MoE's) take 1-2 us less.
+constexpr int kIlCols = 5;   // the table's column counts: 1, 2, 3, 4, 5-8
 struct IlRows {
     int type;
-    uint8_t r[4][5];
+    uint8_t r[kIlCols][5];
 };
 constexpr IlRows kIlRows[] = {
-    {GgmlType::IQ4_XS, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}}},
-    {GgmlType::Q4_K, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
-    {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
-    {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},
-    {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
-    {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}}},
+    {GgmlType::IQ4_XS, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q4_K, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q4_0, {{0, 0, 0, 0, 0}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
+    {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}, {0, 2, 2, 2, 2}}},
 };
 constexpr int kQkvClass = 3;
 int il_rows(int type, int ncols, int n_out) {
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? kQkvClass : 4;
     if (type == GgmlType::IQ4_XS && ncols == 4 && cls == kQkvClass && device_cc("native_mmvq_il") >= kCcRtx50) return 2;
     for (const IlRows& e : kIlRows)
-        if (e.type == type) return ncols <= 4 ? e.r[ncols - 1][cls] : cls ? 2 : 0;
+        if (e.type == type) return e.r[std::min(ncols, kIlCols) - 1][cls];
     return 0;
 }
 
@@ -1350,10 +1398,11 @@ void native_mmvq_il_tune(int rows, bool one) {
 }
 
 namespace {
-/// The formats with native_mmvq_il's own kernels (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0; the i-quants' are iq_mmvq_il's)
+/// The formats with native_mmvq_il's own kernels (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0; the i-quants' are
+/// iq_mmvq_il's)
 bool il_format(int ggml_type) noexcept {
     return ggml_type == GgmlType::IQ4_XS || ggml_type == GgmlType::Q4_K || ggml_type == GgmlType::Q5_K ||
-           ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0;
+           ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0 || ggml_type == GgmlType::Q4_0;
 }
 }   // namespace
 
@@ -1385,7 +1434,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         iq_mmvq_il(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream, r);
         return;
     }
-    validate_shape(n_in, ncols, ggml_type == GgmlType::Q8_0 ? Q8K : QK);
+    validate_shape(n_in, ncols, ggml_type == GgmlType::Q8_0 || ggml_type == GgmlType::Q4_0 ? Q8K : QK);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ggml_type) {
         case GgmlType::IQ4_XS: launch_il_rows<IlIQ4XS>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
@@ -1393,6 +1442,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         case GgmlType::Q5_K: launch_il_rows<IlQ5K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
         case GgmlType::Q6_K: launch_il_rows<IlQ6K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
         case GgmlType::Q8_0: launch_il_rows<IlQ80>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_0: launch_il_rows<IlQ40>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
     }
     launch_check();
 }

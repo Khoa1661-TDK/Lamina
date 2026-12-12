@@ -80,18 +80,20 @@ void Engine::put_tokens(const int32_t* toks, int T) {
 }
 
 void Engine::quant(const float* in, int n, int T) {
-    if (T <= kMaxT) {
-        K::native_quantize_q8_1(in, xq, n, T, st);
-        return;
+    if (T > kMaxT) {   // a prompt chunk: mm() makes its image for each format
+        px = in;
+        pn = n;
+        pimg = kNoImage;
+    } else if (T == 1) {
+        K::native_quantize_q8_1(in, xq, n, 1, st);
+    } else {
+        K::native_quantize_q8_1_il(in, xq, xil, n, T, st);
     }
-    px = in;
-    pn = n;
-    pimg = kNoImage;
 }
 
 void Engine::mm(const Mat& w, float* out, int T) {
     if (T <= kMaxT) {
-        K::native_mmvq(w.type, w.d, xq, out, w.n_in, w.n_out, T, st);
+        K::native_mmvq_il(w.type, w.d, xq, xil, out, w.n_in, w.n_out, T, st);
         return;
     }
     const int image = use_mmq ? MMQ::ds_layout(w.type) : kQ81Image;
@@ -249,7 +251,7 @@ void Engine::layer(int li, int T) {
 void Engine::head(const float* hn, int rows, float* lg, int32_t* pk) {
     const Geometry& g = m->g;
     quant(hn, (int) g.n_embd, rows);
-    K::native_mmvq(m->embd.type, m->embd.d, xq, lg, (int) g.n_embd, (int) g.n_vocab, rows, st);
+    K::native_mmvq_il(m->embd.type, m->embd.d, xq, xil, lg, (int) g.n_embd, (int) g.n_vocab, rows, st);
     if (g.softcap > 0) {
         const int64_t n = (int64_t) rows * g.n_vocab;
         g4k::k_softcap<<<grid1(n), kThreads, 0, st>>>(lg, n, 1.0f / g.softcap, g.softcap);

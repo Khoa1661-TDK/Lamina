@@ -41,10 +41,12 @@ struct Fmt {
     const char* name;
     int block_elems, block_bytes, d_off, dmin_off;
 };
-// the dense formats of the IQ3_XXS and UD-Q4_K_XL files; d_off: the fp16 block scale (random bytes elsewhere)
+// the dense formats of the IQ3_XXS and UD-Q4_K_XL files and Gemma 4's QAT ones (Q4_0); d_off: the fp16 block scale
+// (random bytes elsewhere)
 const Fmt kFmts[] = {
     {23, "IQ4_XS", 256, 136, 0, -1}, {12, "Q4_K", 256, 144, 0, 2}, {13, "Q5_K", 256, 176, 0, 2},
     {14, "Q6_K", 256, 210, 208, -1}, {8, "Q8_0", 32, 34, 0, -1},   {21, "IQ3_S", 256, 110, 0, -1},
+    {2, "Q4_0", 32, 18, 0, -1},
 };
 
 cudaStream_t g_s;
@@ -399,7 +401,7 @@ int main(int argc, char** argv) {
             bad += check_shape(f, *sh.first, sh.second);
             ++cases;
         }
-        if (f.block_elems == 32) {   // Q8_0 also at the shared expert's down shape
+        if (f.block_elems == 32) {   // Q8_0 and Q4_0 also at the shared expert's down shape
             bad += check_shape(f, a640, 2560);
             ++cases;
         }

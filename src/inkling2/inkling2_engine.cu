@@ -693,6 +693,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
                 a.bm[c] = ilv.bm;
                 a.pm[c] = ilv.pm;
                 a.dl[c] = ilv.d;
+                a.sl[c] = ilv.s;
             }
         }
         a.n = n_in;

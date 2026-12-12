@@ -64,6 +64,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill) {
     logits = dzero<float>((size_t) kMaxT * g.n_vocab);
     const int max_in = (int) std::max({N * 2, q_w, ff});                   // (the drafter's input: two rows' width)
     CK(lamina::core::dmalloc(&xq, K::native_q8_1_bytes(max_in, 1) * T));   // (a chunk's rows on the MMVQ too)
+    CK(lamina::core::dmalloc(&xil, K::native_q8_1_il_bytes(max_in, kMaxT)));
     tok_pos = dzero<int32_t>(T + 1);
     pos0 = tok_pos;
     tok = tok_pos + 1;

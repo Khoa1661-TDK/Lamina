@@ -75,6 +75,7 @@ struct Engine {
           *qr = nullptr, *att = nullptr, *o = nullptr, *fg = nullptr, *fu = nullptr, *mlp = nullptr, *moe = nullptr,
           *erows = nullptr, *ewts = nullptr, *hfin = nullptr, *logits = nullptr;
     void *xq = nullptr, *escr = nullptr;   // q8_1 activations (the widest input), the experts' scratch
+    void* xil = nullptr;                   // a window's q8_1 columns interleaved (native_quantize_q8_1_il)
     int32_t *tok_pos = nullptr, *tok = nullptr, *pos0 = nullptr, *pick = nullptr, *ids = nullptr;   // pos0, then tok
     int32_t* hpin = nullptr;   // pinned staging: [0] the position, [1..] the tokens
     unsigned long long* grp_ptr = nullptr;
@@ -156,8 +157,8 @@ struct Engine {
     void experts_rows(const Layer& L, int r0, int T);
     /// A prompt chunk's experts on MMQ: the entries sorted by expert, gate+up and down a launch each
     void experts_mmq(const Layer& L, int T);
-    /// The input of the products after it: T rows of n (a window's q8_1 image in xq at once; a prompt chunk's made by
-    /// mm() for its matrix's format, once for the formats of one image)
+    /// The input of the products after it: T rows of n (a window's q8_1 image in xq at once, 2+ rows interleaved in
+    /// xil too; a prompt chunk's made by mm() for its matrix's format, once for the formats of one image)
     void quant(const float* in, int n, int T);
     /// out [T][n_out] = W in (quant's input)
     void mm(const Mat& w, float* out, int T);

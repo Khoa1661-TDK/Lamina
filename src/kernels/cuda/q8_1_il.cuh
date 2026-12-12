@@ -34,11 +34,14 @@ __device__ __forceinline__ void q8_1_out_lanes(const Q81Out& o, int c, int b, fl
         o.il.bm[(std::size_t) (8 * b + p) * o.cp + c] = (int) w;
         o.il.pm[(std::size_t) (p * o.nb + b) * o.cp + c] = (int) w;
     }
-    if (lane == 0 && o.il.d != nullptr) o.il.d[(std::size_t) b * o.cp + c] = __low2float(code.ds);
+    if (lane == 0 && o.il.d != nullptr) {
+        o.il.d[(std::size_t) b * o.cp + c] = __low2float(code.ds);
+        o.il.s[(std::size_t) b * o.cp + c] = __high2float(code.ds);
+    }
 }
 
 // NC columns of the block-major (PM false) or position-major copy: u(b, p, o) = int p of q8_1 block b of every column,
-// scales(b, o) = their scales
+// scales(b, o) = their scales, sums(b, o) = their sums
 template <int NC, bool PM> struct Q81Il {
     static constexpr int CP = native_q8_1_il_cp(NC);
     const int* __restrict__ q;
@@ -65,8 +68,10 @@ template <int NC, bool PM> struct Q81Il {
             }
         }
     }
-    __device__ __forceinline__ void scales(int b, float (&o)[NC]) const {
-        const float* s = d + std::size_t(b) * CP;
+    __device__ __forceinline__ void scales(int b, float (&o)[NC]) const { cols(d + std::size_t(b) * CP, o); }
+    // the sums follow the scales (q8_1_il_parts)
+    __device__ __forceinline__ void sums(int b, float (&o)[NC]) const { cols(d + (std::size_t(nb) + b) * CP, o); }
+    __device__ __forceinline__ static void cols(const float* __restrict__ s, float (&o)[NC]) {
         if constexpr (CP == 2) {
             const float2 a = *reinterpret_cast<const float2*>(s);
             o[0] = a.x;
@@ -97,6 +102,9 @@ struct Q81One {
     __device__ __forceinline__ void scales(int b, float (&o)[1]) const {
         o[0] = __low2float(*reinterpret_cast<const half2*>(x + std::size_t(b) * kQ8_1Bytes));
     }
+    __device__ __forceinline__ void sums(int b, float (&o)[1]) const {
+        o[0] = __high2float(*reinterpret_cast<const half2*>(x + std::size_t(b) * kQ8_1Bytes));
+    }
 };
 
 // The activations a kernel for NC columns reads: one column's q8_1 blocks, 2+ columns' interleaved copy (nb blocks a
@@ -106,16 +114,18 @@ template <int NC, bool PM> __device__ __forceinline__ auto q8_1_cols(const void*
     else return Q81Il<NC, PM>{static_cast<const int*>(xq), xd, nb};
 }
 
-// The copy's parts inside the buffer native_q8_1_il_bytes sizes: bm, pm (int32) and d (float).
+// The copy's parts inside the buffer native_q8_1_il_bytes sizes: bm, pm (int32), d and s (float).
 struct Q81IlParts {
     const int* bm;
     const int* pm;
     const float* d;
+    const float* s;
 };
 inline Q81IlParts q8_1_il_parts(const void* x_il, int n_in, int ncols) {
-    const std::size_t words = std::size_t(n_in / 32) * 8 * std::size_t(native_q8_1_il_cp(ncols));
+    const std::size_t blocks = std::size_t(n_in / 32) * std::size_t(native_q8_1_il_cp(ncols)), words = 8 * blocks;
     const int* bm = static_cast<const int*>(x_il);
-    return {bm, bm + words, reinterpret_cast<const float*>(bm + 2 * words)};
+    const float* d = reinterpret_cast<const float*>(bm + 2 * words);
+    return {bm, bm + words, d, d + blocks};
 }
 
 }   // namespace
