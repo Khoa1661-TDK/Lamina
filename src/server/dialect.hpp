@@ -124,6 +124,7 @@ private:
     void ch(char c, std::string& out);
     void chan_head(char c, std::string& out);
     void key(char c, std::string& out);
+    void key_quote_tag();
     void value_start(char c, std::string& out);
     void scalar(char c, std::string& out);
     bool close_value(char c, std::string& out);
@@ -140,7 +141,7 @@ private:
     std::string buf_;        // a channel's name, a call's head, a key
     std::string stack_;      // the nested containers open, '{' or '['
     // a nested dict's key read (inside its quotes; quoted: its text as it is), a nested string open
-    bool nkey_ = false, nquote_ = false, nkey_quoted_ = false, nstr_ = false;
+    bool nkey_ = false, key_quote_ = false, key_quoted_ = false, nstr_ = false;
 };
 /// the server's Qwen-form text for a prompt (the close of thinking, a forced call's opening) in Gemma 4's form
 std::string qwen_to_gemma4(std::string_view s);

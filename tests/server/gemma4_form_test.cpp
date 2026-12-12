@@ -168,6 +168,13 @@ int main() {
             const json want = json::parse(R"({"opts": {"a:b": 1}})");
             CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather" && g.calls[0].second == want);
         }
+        {   // a quoted top-level key, a colon inside it, spaces around its quotes: the key as it is
+            const Got g = run({"<|tool_call>", "call:get_weather{", " ", kQ, "a:b", kQ, " ", ":", "1", ",", "c", ":",
+                               "2", "}", "<tool_call|>"},
+                              kOff, false, step);
+            const json want = json::parse(R"({"a:b": 1, "c": 2})");
+            CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather" && g.calls[0].second == want);
+        }
         {   // a quoted nested key's text as it is: its edge spaces and a tag's text inside it kept, the spaces around
             // its quotes not
             const Got g = run({"<|tool_call>", "call:get_weather{", "opts", ":{", " ", kQ, " a ", "<turn|>", "b ", kQ,

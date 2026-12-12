@@ -321,7 +321,7 @@ void Gemma4Translator::end_call(std::string& out, bool in_param) {
     out += kQwenCallClose;
     buf_.clear();
     stack_.clear();
-    nkey_ = nquote_ = nkey_quoted_ = nstr_ = false;
+    nkey_ = key_quote_ = key_quoted_ = nstr_ = false;
     st_ = St::kText;
 }
 
@@ -419,6 +419,11 @@ void Gemma4Translator::thought_tag(std::string_view t, std::string& out) {
 /// a tag in a call outside a nested value: a string's quotes, the call's close; inside a string its text, elsewhere
 /// another tag dropped
 void Gemma4Translator::call_tag(std::string_view t, std::string& out) {
+    if (st_ == St::kKey && (t == g4::kQuote || key_quote_)) {   // a quoted key's quotes, a tag's text inside them
+        if (t == g4::kQuote) key_quote_tag();
+        else buf_ += t;
+        return;
+    }
     if (st_ == St::kStr) {
         if (t == g4::kQuote) st_ = St::kAfterValue;
         else out += t;
@@ -433,9 +438,8 @@ void Gemma4Translator::call_tag(std::string_view t, std::string& out) {
 /// a tag inside a nested value: a quote opens or closes a key or a string; inside them another tag is their text
 void Gemma4Translator::nested_tag(std::string_view t, std::string& out) {
     if (t == g4::kQuote && nkey_) {
-        nquote_ = !nquote_;
-        nkey_quoted_ = true;
-    } else if (nkey_ && nquote_) {
+        key_quote_tag();
+    } else if (nkey_ && key_quote_) {
         buf_ += t;
     } else if (t == g4::kQuote) {
         out += '"';
@@ -471,7 +475,7 @@ void Gemma4Translator::nested(char c, std::string& out) {
     const auto close = [&] {
         out += c;
         stack_.pop_back();
-        nkey_ = nkey_quoted_ = false;
+        nkey_ = key_quoted_ = false;
         if (stack_.empty()) st_ = St::kAfterValue;
     };
     if (nstr_) {
@@ -479,19 +483,19 @@ void Gemma4Translator::nested(char c, std::string& out) {
         return;
     }
     if (nkey_) {   // a dict's bare (or quoted) key, up to its colon
-        if (nquote_) {
+        if (key_quote_) {
             buf_ += c;
-        } else if (is_space(c) && (buf_.empty() || nkey_quoted_)) {   // (around the key)
-        } else if (buf_.empty() && !nkey_quoted_ && c == '}') {
+        } else if (is_space(c) && (buf_.empty() || key_quoted_)) {   // (around the key)
+        } else if (buf_.empty() && !key_quoted_ && c == '}') {
             close();
         } else if (c != ':') {
             buf_ += c;
         } else {
             out += '"';
-            for (const char k : nkey_quoted_ ? buf_ : strip(buf_)) json_char(k, out);
+            for (const char k : key_quoted_ ? buf_ : strip(buf_)) json_char(k, out);
             out += "\":";
             buf_.clear();
-            nkey_ = nkey_quoted_ = false;
+            nkey_ = key_quoted_ = false;
         }
         return;
     }
@@ -509,18 +513,29 @@ void Gemma4Translator::nested(char c, std::string& out) {
     }
 }
 
-/// a top-level key's character, up to its colon; '}' before one: the arguments end
+/// a top-level key's character, up to its colon (a quoted key's text as it is, a bare one's stripped); '}' before
+/// one: the arguments end
 void Gemma4Translator::key(char c, std::string& out) {
-    if (buf_.empty() && (is_space(c) || c == ',')) return;
-    if (buf_.empty() && c == '}') {
+    if (key_quote_) {
+        buf_ += c;
+    } else if (buf_.empty() && !key_quoted_ && c == '}') {
         st_ = St::kCallEnd;
+    } else if (is_space(c) && (buf_.empty() || key_quoted_)) {   // (around the key)
+    } else if (c == ',' && buf_.empty() && !key_quoted_) {       // (the value's comma before it)
     } else if (c != ':') {
         buf_ += c;
     } else {
-        out += std::string(kParamStart) + std::string(strip(buf_)) + ">\n";
+        out += std::string(kParamStart) + (key_quoted_ ? buf_ : std::string(strip(buf_))) + ">\n";
         buf_.clear();
+        key_quoted_ = false;
         st_ = St::kValue;
     }
+}
+
+/// a key's quote tag: it opens or closes the key's text
+void Gemma4Translator::key_quote_tag() {
+    key_quote_ = !key_quote_;
+    key_quoted_ = true;
 }
 
 /// a top-level value's first character: a nested value's bracket, else a scalar's (a string opens with a quote tag)
