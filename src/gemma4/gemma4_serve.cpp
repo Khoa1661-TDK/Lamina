@@ -213,12 +213,10 @@ struct Serve {
         const auto d0 = Clock::now();
         if (!r.rq.score.empty())
             lamina::program::print_logprobs(r.rq.score, r.lg.empty() ? nullptr : r.lg.data(), (int64_t) r.lg.size());
-        int32_t nx = E.pick_next(sp, 0, hist);
         const std::vector<int32_t>& ends = E.m->end_ids;
-        auto emit = [&](int32_t t) {
+        auto emit = [&](int32_t t, int) {
             serve_print("T %d\n", t);
             ++r.produced;
-            hist.push_back(t);
             const bool eos = std::find(ends.begin(), ends.end(), t) != ends.end();
             if (const char* f = lamina::program::finish_of(eos, in->stop.load(),
                                                            r.produced >= max_new || E.pos + 2 * kMaxT >= E.ctx)) {
@@ -227,29 +225,12 @@ struct Serve {
             }
             return true;
         };
-        while (true) {
-            if (nx < 0) {
-                r.finish = proto::kFinishNonfinite;
-                break;
-            }
-            if (!emit(nx)) break;
-            if (E.drafts > 0) {
-                const int n = (int) std::min<long long>(E.drafts, max_new - r.produced);
-                bool going = true;
-                const Engine::Window w = E.drafted(nx, n, sp, hist.data(), (int64_t) hist.size() - 1,
-                                                   [&](int32_t t, int) { return going = emit(t); });
-                r.offered += (long long) w.drafts.size();
-                r.kept += w.kept;
-                if (!going) break;
-                nx = w.next;
-            } else {
-                E.put_tokens(&nx, 1);
-                E.forward(1, 1);
-                E.keep_rows({nx}, 1);
-                nx = E.pick_next(sp, 0, hist);
-            }
-        }
-        if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {
+        const Engine::Answered a = E.answer(E.pick_next(sp, 0, hist), max_new, E.drafts, sp, hist, {}, emit,
+                                            [&] { return E.pick_next(sp, 0, hist); });
+        r.offered = a.offered;
+        r.kept = a.kept;
+        if (a.nonfinite) {
+            r.finish = proto::kFinishNonfinite;
             E.reset();
             if (cache) cache->poison(0);
             lamina::program::log_nonfinite();
@@ -394,58 +375,33 @@ int generate(Engine& E, Args& o) {
     std::vector<float> lg;
     E.host_logits(0, lg);
     const double pp_ms = ms_since(t0);
-    const lamina::kernels::SamplerParams greedy = lamina::program::sampler_params({});
     const auto t1 = Clock::now();
-    std::vector<int32_t> gen;
-    int64_t offered = 0, kept = 0, windows = 0;
-    int32_t x = -1;
-    E.host_picks(1, &x);
-    if (E.drafts > 0 && forced.empty()) {
-        std::vector<int32_t> hist(prompt.begin(), prompt.end());
-        while (x >= 0) {
-            gen.push_back(x);
-            if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
-            if ((int) gen.size() >= o.gen.n_gen) break;
-            hist.push_back(x);
-            const int n = std::min(E.drafts, o.gen.n_gen - (int) gen.size());
-            const Engine::Window w =
-                E.drafted(x, n, greedy, hist.data(), (int64_t) hist.size() - 1, [&](int32_t t, int k) {
-                    gen.push_back(t);
-                    hist.push_back(t);
-                    if (ff) {
-                        E.host_logits(k, lg);
-                        std::fwrite(lg.data(), 4, lg.size(), ff);
-                    }
-                    return (int) gen.size() < o.gen.n_gen;
-                });
-            ++windows;
-            offered += (int64_t) w.drafts.size();
-            kept += w.kept;
-            if ((int) gen.size() >= o.gen.n_gen) break;
-            x = w.next;
-            if (ff) E.host_logits(w.kept, lg);
+    std::vector<int32_t> gen, hist = lamina::program::penalty_history(prompt);
+    auto emit = [&](int32_t t, int row) {
+        gen.push_back(t);
+        if (ff) {
+            E.host_logits(row, lg);
+            std::fwrite(lg.data(), 4, lg.size(), ff);
         }
-    } else {
-        for (int i = 0; i < o.gen.n_gen && x >= 0; ++i) {
-            gen.push_back(x);
-            if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
-            if (i + 1 == o.gen.n_gen) break;
-            const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : x;
-            E.put_tokens(&nx, 1);
-            E.forward(1, 1);
-            E.keep_rows({nx}, 1);
-            E.host_picks(1, &x);
-            if (ff) E.host_logits(0, lg);
-        }
-    }
+        return (int) gen.size() < o.gen.n_gen;
+    };
+    auto greedy_pick = [&] {
+        int32_t x = -1;
+        E.host_picks(1, &x);
+        return x;
+    };
+    Engine::Answered a;
+    if (o.gen.n_gen > 0)
+        a = E.answer(greedy_pick(), o.gen.n_gen, forced.empty() ? E.drafts : 0, lamina::program::sampler_params({}),
+                     hist, forced, emit, greedy_pick);
     const double tg_ms = ms_since(t1);
     if (ff) std::fclose(ff);
     lamina::program::print_gen(gen);
     lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), tg_ms);
-    if (windows > 0)
+    if (a.windows > 0)
         std::fprintf(stderr, "lamina: %lld windows, %lld drafts offered, %lld kept (%.1f%%), %.2f tokens a window\n",
-                     (long long) windows, (long long) offered, (long long) kept,
-                     offered ? 100.0 * (double) kept / (double) offered : 0.0, (double) gen.size() / (double) windows);
+                     a.windows, a.offered, a.kept, a.offered ? 100.0 * (double) a.kept / (double) a.offered : 0.0,
+                     (double) gen.size() / (double) a.windows);
     return 0;
 }
 

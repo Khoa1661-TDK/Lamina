@@ -421,6 +421,12 @@ int32_t Engine::pick_next(const lamina::kernels::SamplerParams& sp, int r, const
     return t;
 }
 
+void Engine::step(int32_t t) {
+    put_tokens(&t, 1);
+    forward(1, 1);
+    keep_rows({t}, 1);
+}
+
 std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
     std::vector<int32_t> out;
     if (!m->drafter.on || n <= 0 || pos <= 0) return out;

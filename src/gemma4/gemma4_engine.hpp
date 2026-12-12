@@ -221,6 +221,8 @@ struct Engine : Card {
     void host_picks(int n, int32_t* out);
     /// The next token by a request's chain from logits row r
     int32_t pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist);
+    /// One token at the position through the model: its logits in row 0
+    void step(int32_t t);
 
     // ---- the forward's parts
     void layer(int li, int T);
@@ -284,6 +286,51 @@ struct Engine : Card {
     /// After a window: the state takes its first n rows (the rest stay past the position, never read), the drafter's
     /// seed the last one's normed hidden
     void keep_rows(const std::vector<int32_t>& win, int n);
+
+    /// An answer's tokens from x, the token after the prompt (decided, not processed), up to max_new: each appended to
+    /// `hist` (the penalties' history, the drafts' tail) and passed to emit(t, row), its logits' row (false: the answer
+    /// ends after it).  With n_drafts > 0 in drafted windows by the chain `sp`, else a forward a token (forced[i]
+    /// through the model in the i-th token's place where given), the next token pick(); a non-finite pick ends it.
+    struct Answered {
+        long long windows = 0, offered = 0, kept = 0;
+        bool nonfinite = false;
+    };
+    template <class Emit, class Pick>
+    Answered answer(int32_t x, long long max_new, int n_drafts, const lamina::kernels::SamplerParams& sp,
+                    std::vector<int32_t>& hist, const std::vector<int32_t>& forced, Emit emit, Pick pick) {
+        Answered a;
+        long long emitted = 0;
+        int row = 0;   // x's logits row
+        for (;;) {
+            if (x < 0) {
+                a.nonfinite = true;
+                return a;
+            }
+            hist.push_back(x);
+            ++emitted;
+            if (!emit(x, row)) return a;
+            if (n_drafts > 0) {
+                const int n = (int) std::min<long long>(n_drafts, max_new - emitted);
+                bool going = true;
+                const Window w = drafted(x, n, sp, hist.data(), (int64_t) hist.size() - 1, [&](int32_t t, int k) {
+                    hist.push_back(t);
+                    ++emitted;
+                    return going = emit(t, k);
+                });
+                ++a.windows;
+                a.offered += (long long) w.drafts.size();
+                a.kept += w.kept;
+                if (!going) return a;
+                x = w.next;
+                row = w.kept;
+            } else {
+                const size_t i = (size_t) emitted - 1;
+                step(i < forced.size() ? forced[i] : x);
+                x = pick();
+                row = 0;
+            }
+        }
+    }
 
     // ---- the state the conversation cache keeps: the window layers' rings, the last row's normed hidden
     uint64_t state_bytes() const;
