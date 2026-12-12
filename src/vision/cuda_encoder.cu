@@ -224,9 +224,12 @@ __global__ void k_pool_std(const float* x, float* out, const float* b, const flo
 constexpr int kHeadPad = 80;     // a head's values as the attention takes them: its 72 (Inkling 2's 64) and zeros to 80
 constexpr int kRopeFreqs = 18;   // rotary pairs a section at most: Qwen's and Gemma 4's d_head / 4 (Inkling 2's 16)
 
-/// a head width the attention and the rotary tables take where it is not Qwen's and Hy4's 72 (Inkling 2's, gemma4v's):
-/// in fours, a rotary section (a quarter of a head) kRopeFreqs pairs at most
-constexpr bool rotary_head_fits(int D) { return D <= kHeadPad && D % 4 == 0 && D / 4 <= kRopeFreqs; }
+/// the widest head the attention and the rotary tables take: a rotary section (a quarter of a head) of kRopeFreqs
+/// pairs at most
+constexpr int kMostRotaryHead = std::min(kHeadPad, 4 * kRopeFreqs);
+/// a head width they take where it is not Qwen's and Hy4's 72 (Inkling 2's, gemma4v's): in fours, kMostRotaryHead at
+/// most
+constexpr bool rotary_head_fits(int D) { return D <= kMostRotaryHead && D % 4 == 0; }
 
 /// A chunk's q, k and v rows ([T][3 E] FP32, the three one after the other, plus their bias) into the attention's
 /// FP16 layouts: q16 [token][head][80], k16 and v16 [head][token][80], a head's values padded with zeros.  With `cs`
@@ -863,8 +866,8 @@ private:
     void load_gemma4v() {
         const int E = proj_.n_embd, H = proj_.n_head, D = proj_.d_head(), P = proj_.patch_size;
         if (E != H * D || !rotary_head_fits(D))
-            throw std::runtime_error("its heads are not of a width this encoder's attention kernel takes (up to 80 "
-                                     "values, in fours)");
+            throw std::runtime_error("its heads are not of a width this encoder's attention kernel takes (up to " +
+                                     std::to_string(kMostRotaryHead) + " values, in fours)");
         if (H * 32 > kMaxBlockThreads)   // (k_qkv_g4: a warp a head)
             throw std::runtime_error("its tower has " + std::to_string(H) + " heads; this encoder takes " +
                                      std::to_string(kMaxBlockThreads / 32) + " at most");
@@ -916,7 +919,8 @@ private:
         const bool qwen = proj_.kind == ProjectorKind::qwen3vl, ink = proj_.kind == ProjectorKind::inkling2v;
         if (E != H * D || !(ink ? rotary_head_fits(D) : D == 72))
             throw std::runtime_error("its heads are not of a width this encoder's attention kernel takes (72 values; "
-                                     "Inkling 2's up to 80 in fours)");
+                                     "Inkling 2's up to " +
+                                     std::to_string(kMostRotaryHead) + " in fours)");
         const int P = proj_.patch_size, in = 3 * P * P;
         // the patch kernel as a matrix [E][3 P P]; Qwen's two summed, and side by side as [E][2 3 P P] for a video's
         // pair (a row: the first frame's patch, then the second's)
