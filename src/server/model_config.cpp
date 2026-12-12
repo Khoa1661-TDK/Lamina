@@ -719,7 +719,8 @@ void ModelReport::flash() {
     const std::string layer = drafter_arg(pa);   // (--drafter, or an earlier name of it)
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     else if (!layer.empty())
-        say((drafter_kind(layer) == DrafterKind::DFlash2 ? "  drafts: the DFlash2 drafter " : "  draft layer: ") +
+        say((drafter_kind(config_path(c, layer)) == DrafterKind::DFlash2 ? "  drafts: the DFlash2 drafter "
+                                                                         : "  draft layer: ") +
             layer);
     else if (m.mtp_layers > 0)
         say(EngineArgs(pa).has("--no-mtp") ? "  drafts: none (--no-mtp)" : "  drafts: the file's MTP block");
@@ -739,16 +740,17 @@ double ModelReport::drafter_at(bool in_ram) const {
     // the drafter's file, its rings at its reach (131,072 cells, 32,768 with experts in RAM, no more than a set
     // context) and its buffers
     if (drafter_named.empty()) return 0.0;
+    const std::string file = config_path(c, drafter_named);   // (a relative name from the config's folder)
     std::error_code ec;
-    const auto size = std::filesystem::file_size(u8_path(drafter_named), ec);
+    const auto size = std::filesystem::file_size(u8_path(file), ec);
     if (ec) return 0.0;
     const int64_t reach = inkling2::drafter_reach(reach_set, in_ram, ctx_set);
     uint64_t rings = 0;
     try {
-        rings = inkling2::drafter_file_rings_bytes(drafter_named, reach, q8);
+        rings = inkling2::drafter_file_rings_bytes(file, reach, q8);
     } catch (const std::exception&) {}
     // (the checkpoint's mtp.safetensors: its matrices as the engine makes them, Q8_0)
-    return (double) inkling2::drafter_weights_bytes(drafter_named, size) + (double) rings + kInkDrafterGiB * kGiB;
+    return (double) inkling2::drafter_weights_bytes(file, size) + (double) rings + kInkDrafterGiB * kGiB;
 }
 
 std::string ModelReport::kt(double tokens) {   // "1,762K"
