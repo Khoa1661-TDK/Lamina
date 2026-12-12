@@ -531,14 +531,16 @@ bool contains_space(std::string_view s) {
     return false;
 }
 
-std::string replace_all(std::string s, std::string_view from, std::string_view to) {
-    if (from.empty()) return s;
-    size_t i = 0;
-    while ((i = s.find(from, i)) != std::string::npos) {
-        s.replace(i, from.size(), to);
-        i += to.size();
+std::string replace_all(std::string_view s, std::string_view from, std::string_view to) {
+    if (from.empty()) return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    size_t pos = 0;
+    for (size_t at = s.find(from); at != std::string_view::npos; at = s.find(from, pos)) {
+        out.append(s.substr(pos, at - pos)).append(to);
+        pos = at + from.size();
     }
-    return s;
+    return out.append(s.substr(pos));
 }
 
 std::vector<std::string> split(std::string_view s, std::string_view sep) {

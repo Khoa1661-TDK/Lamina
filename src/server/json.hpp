@@ -79,7 +79,7 @@ bool digits(std::string_view s, bool sign = false);   ///< ASCII digits alone, a
 /// s.startswith(p) for any of `ps`
 bool starts_with_any(std::string_view s, std::initializer_list<std::string_view> ps);
 bool contains_space(std::string_view s);   ///< any(c.isspace() for c in s)
-std::string replace_all(std::string s, std::string_view from, std::string_view to);
+std::string replace_all(std::string_view s, std::string_view from, std::string_view to);
 std::vector<std::string> split(std::string_view s, std::string_view sep);
 std::vector<std::string> split_ws(std::string_view s);   ///< str.split(): the fields between ASCII whitespace
 /// str.splitlines(): \n, \r, \r\n, \v, \f, \x1c-\x1e, \x85, U+2028 and U+2029 end a line

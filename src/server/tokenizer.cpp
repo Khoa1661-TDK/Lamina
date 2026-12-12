@@ -84,22 +84,16 @@ constexpr size_t kPieceCacheMax = 200000;
 constexpr size_t kPieceCacheBytes = 64u << 20;   // (Gemma 4's pieces are whole lines)
 
 constexpr std::string_view kSpaceMark = "\xE2\x96\x81";   // U+2581, Gemma 4's space
-constexpr int32_t kTypeByte = 6;                          // GGUF token type BYTE: <0xNN>
+// GGUF token types: CONTROL and USER_DEFINED (a literal: its text as written), BYTE (<0xNN>)
+constexpr int32_t kTypeControl = 3, kTypeUserDefined = 4, kTypeByte = 6;
+
+bool literal(int32_t type) { return type == kTypeControl || type == kTypeUserDefined; }
 
 /// the bytes of a UTF-8 character by its first byte (valid text)
-size_t utf8_len(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : 4; }
+size_t utf8_bytes(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : 4; }
 
-/// text with every `from` replaced by `to`
-std::string replace_all(std::string_view text, std::string_view from, std::string_view to) {
-    std::string out;
-    out.reserve(text.size());
-    size_t pos = 0;
-    for (size_t at = text.find(from); at != std::string_view::npos; at = text.find(from, pos)) {
-        out.append(text.substr(pos, at - pos)).append(to);
-        pos = at + from.size();
-    }
-    return out.append(text.substr(pos));
-}
+/// line breaks alone (Gemma 4's tokens of runs of them)
+bool line_breaks(std::string_view s) { return !s.empty() && s.find_first_not_of('\n') == std::string_view::npos; }
 
 }   // namespace
 
@@ -184,18 +178,18 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         return t;
     }
 
-    // each token's bytes; a literal (types 3 and 4) is its text as written
+    // each token's bytes; a literal is its text as written
     t->bytes_.resize(n_tok);
     // llama.cpp's ignore_merges, set for inkling2 and qwen4: a piece whose text in the byte alphabet is a token's is
     // that token
     const bool whole_pieces = t->pre == "inkling2" || t->pre == "qwen4";
     std::string raw;
     for (size_t i = 0; i < n_tok; ++i) {
-        if (types[i] == 3 || types[i] == 4) t->add_literal((int32_t) i, texts[i], types[i]);
+        if (literal(types[i])) t->add_literal((int32_t) i, texts[i], types[i]);
         // a literal's text is in the byte alphabet as well (ASCII), so its bytes come the same way
         const bool decoded = alphabet_to_bytes(texts[i], raw);
         if (!decoded) {
-            if (types[i] == 3 || types[i] == 4) raw = texts[i];
+            if (literal(types[i])) raw = texts[i];
             else raw.clear();   // not decodable: such a token decodes to nothing (none in these vocabularies)
         }
         t->bytes_[i] = raw;
@@ -218,8 +212,8 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
 void Tokenizer::add_literal(int32_t id, const std::string& text, int32_t type) {
     literal_ids_.emplace(text, id);
     literal_texts_.push_back(text);
-    if (type == 3) control_.push_back(text);
-    if (!text.empty()) lits_.push_back({id, text, type == 4});
+    if (type == kTypeControl) control_.push_back(text);
+    if (!text.empty()) lits_.push_back({id, text, type == kTypeUserDefined});
     max_special_len_ = std::max(max_special_len_, text.size());
 }
 
@@ -236,7 +230,7 @@ void Tokenizer::chars_vocab(const std::vector<std::string>& texts, const std::ve
     std::array<bool, 256> have{};
     for (size_t i = 0; i < texts.size(); ++i) {
         const std::string& s = texts[i];
-        if (types[i] == 3 || types[i] == 4) {
+        if (literal(types[i])) {
             add_literal((int32_t) i, s, types[i]);
             bytes_[i] = s;
             continue;
@@ -249,8 +243,8 @@ void Tokenizer::chars_vocab(const std::vector<std::string>& texts, const std::ve
             continue;
         }
         bytes_[i] = replace_all(s, kSpaceMark, " ");
-        const bool breaks = !s.empty() && s.find_first_not_of('\n') == std::string::npos;
-        if (breaks || (!s.empty() && utf8_len((unsigned char) s[0]) == s.size())) symbol_ids_.emplace(s, (int32_t) i);
+        if (line_breaks(s) || (!s.empty() && utf8_bytes((unsigned char) s[0]) == s.size()))
+            symbol_ids_.emplace(s, (int32_t) i);
     }
     for (int b = 0; b < 256; ++b)
         if (!have[b]) {
@@ -306,7 +300,7 @@ void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
         for (const char c : piece) parts.push_back(byte_token_[(unsigned char) c]);
     } else {
         for (size_t i = 0; i < piece.size();) {
-            const size_t len = utf8_len((unsigned char) piece[i]);
+            const size_t len = utf8_bytes((unsigned char) piece[i]);
             const auto it = symbol_ids_.find(piece.substr(i, len));
             parts.push_back(it != symbol_ids_.end() ? it->second : -1 - (int32_t) i);
             i += len;
@@ -318,7 +312,7 @@ void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
             return;
         }
         const size_t at = (size_t) (-1 - v);
-        for (size_t k = at, e = at + utf8_len((unsigned char) piece[at]); k < e; ++k)
+        for (size_t k = at, e = at + utf8_bytes((unsigned char) piece[at]); k < e; ++k)
             out.push_back(byte_token_[(unsigned char) piece[k]]);
     };
     const size_t n = parts.size();
@@ -389,7 +383,7 @@ void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
 
 std::vector<int32_t> Tokenizer::piece_ids(const std::string& piece) const {
     if (chars_) {
-        if (piece.find_first_not_of('\n') == std::string::npos)
+        if (line_breaks(piece))
             if (const auto it = symbol_ids_.find(piece); it != symbol_ids_.end()) return {it->second};
     } else if (const auto w = whole_.find(piece); w != whole_.end()) {
         return {w->second};
