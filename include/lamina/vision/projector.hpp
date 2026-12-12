@@ -7,6 +7,7 @@
 #include "lamina/vision/projector_types.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -18,6 +19,11 @@ struct ggml_context;
 struct gguf_context;
 
 namespace lamina::vision {
+
+/// gemma4uv's patch LayerNorms' epsilon: PyTorch's default, as mtmd has it
+inline constexpr float kGemma4PatchNormEps = 1e-5f;
+/// gemma4v's pixels brought to [-1, 1] before its patch kernel, v * scale + bias (mtmd's)
+inline constexpr float kGemma4PixelScale = 2.0f, kGemma4PixelBias = -1.0f;
 
 /// What a projector's header says, and how its pictures are sized.
 struct ProjectorParams {
@@ -40,6 +46,8 @@ struct ProjectorParams {
     bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
     /// the encoder takes videos with it
     bool video() const { return projector_type(kind).video; }
+    /// the attention's scale of the scores: 1/sqrt(a head's width), Gemma 4's 1 (its heads' norms scale them)
+    float kq_scale() const { return gemma4() ? 1.0f : 1.0f / std::sqrt((float) d_head()); }
 
     /// a head's values
     int d_head() const { return n_embd_head > 0 ? n_embd_head : n_head > 0 ? n_embd / n_head : 0; }   // (0: no heads)

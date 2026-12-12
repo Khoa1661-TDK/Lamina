@@ -143,9 +143,8 @@ struct Graph {
         : m(model), ctx0(ctx), gf(ggml_new_graph_custom(ctx, kMaxNodes, false)), img_w(w), img_h(h),
           patch_size(model.patch_size), n_patches_x(w / model.patch_size), n_patches_y(h / model.patch_size),
           n_patches(n_patches_x * n_patches_y), n_embd(model.n_embd), n_head(model.n_head), n_head_kv(model.n_head_kv),
-          d_head(model.d_head()), n_layer(model.n_layer), eps(model.eps),
-          kq_scale(model.kind == Kind::gemma4v ? 1.0f : 1.0f / sqrtf((float) d_head)), flash(flash_attention),
-          head_pad(pad), n_batch(frames) {}
+          d_head(model.d_head()), n_layer(model.n_layer), eps(model.eps), kq_scale(model.kq_scale()),
+          flash(flash_attention), head_pad(pad), n_batch(frames) {}
 
     ggml_tensor* build_inp_raw() {
         inp_raw = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, img_w, img_h, 3, n_batch);
@@ -537,7 +536,7 @@ struct Graph {
     // patches, scaled, standardized, normed and projected to the text model's width
     ggml_cgraph* build_gemma4v() {
         build_inp_raw();
-        ggml_tensor* inp = ggml_scale_bias(ctx0, inp_raw, 2.0f, -1.0f);
+        ggml_tensor* inp = ggml_scale_bias(ctx0, inp_raw, kGemma4PixelScale, kGemma4PixelBias);
         inp = ggml_conv_2d(ctx0, m.patch_embd_0, inp, patch_size, patch_size, 0, 0, 1, 1);
         inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
         inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
@@ -593,17 +592,16 @@ struct Graph {
     // models/gemma4uv.cpp: no tower - each patch's pixels LayerNormed, projected, normed, its positions added and
     // normed (PyTorch's LayerNorm eps), then the RMS norm and the projection to the text model's width
     ggml_cgraph* build_gemma4uv() {
-        constexpr float kLayerNormEps = 1e-5f;
         build_inp_raw();
         ggml_tensor* kernel = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, patch_size, patch_size, inp_raw->ne[2]);
         ggml_tensor* inp = ggml_im2col(ctx0, kernel, inp_raw, patch_size, patch_size, 0, 0, 1, 1, true, inp_raw->type);
         inp = ggml_reshape_2d(ctx0, inp, inp->ne[0], inp->ne[1] * inp->ne[2] * inp->ne[3]);
-        inp = build_norm(inp, m.patch_norm[0][0], m.patch_norm[0][1], false, kLayerNormEps);
+        inp = build_norm(inp, m.patch_norm[0][0], m.patch_norm[0][1], false, kGemma4PatchNormEps);
         inp = ggml_mul_mat(ctx0, m.patch_embd_0, inp);
         inp = ggml_add(ctx0, inp, m.patch_bias);
-        inp = build_norm(inp, m.patch_norm[1][0], m.patch_norm[1][1], false, kLayerNormEps);
+        inp = build_norm(inp, m.patch_norm[1][0], m.patch_norm[1][1], false, kGemma4PatchNormEps);
         inp = add_gemma4_positions(inp);
-        inp = build_norm(inp, m.patch_norm[2][0], m.patch_norm[2][1], false, kLayerNormEps);
+        inp = build_norm(inp, m.patch_norm[2][0], m.patch_norm[2][1], false, kGemma4PatchNormEps);
         ggml_tensor* cur = ggml_rms_norm(ctx0, inp, eps);
         cur = ggml_mul_mat(ctx0, m.input_proj, cur);
         ggml_build_forward_expand(gf, cur);
@@ -791,9 +789,6 @@ private:
                 m_.patch_norm[i][0] = get(n + ".weight");
                 m_.patch_norm[i][1] = get(n + ".bias");
             }
-            if (m_.position_embd->type != GGML_TYPE_F32 || m_.position_embd->ne[0] != m_.n_embd ||
-                m_.position_embd->ne[2] != 2)
-                throw std::runtime_error("its position tables are not two F32 tables of the tower's width");
         } else if (m_.kind == Kind::inkling2v) {   // its projector: two matrices, no biases
             m_.mm_0_w = get("mm.1.weight");
             m_.mm_1_w = get("mm.2.weight");

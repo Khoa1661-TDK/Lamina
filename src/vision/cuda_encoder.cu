@@ -813,10 +813,9 @@ private:
             if ((int64_t) w.size() != (int64_t) E * in)
                 throw std::runtime_error("its patch kernel has another shape than the tower's");
             patch_ = mat_f32(w, E, in);
-            pos_host_ = proj_.floats("v.position_embd.weight");   // the column's table, then the row's
-            n_side_ = (int) (pos_host_.size() / (2 * (size_t) E));
-            if ((size_t) n_side_ * 2 * E != pos_host_.size())
-                throw std::runtime_error("its position tables are not two tables of the tower's width");
+            // the column's table, then the row's (their shape Projector's check)
+            pos_host_ = proj_.floats("v.position_embd.weight");
+            n_side_ = (int) proj_.find("v.position_embd.weight")->ne[1];
         }
         patch_b_ = vit ? nullptr : vec("v.patch_embd.bias", E);
         for (int i = 0; i < 3 && !vit; ++i) {
@@ -1301,7 +1300,7 @@ private:
                 }
                 k_qkv<<<(unsigned) T, 256, 0, st_>>>(c32_, l.qkv_b, q16_, k16_, v16_, cs, (int) t0, N, H, D, pw, cls);
             }
-            attention(N, 1.0f / sqrtf((float) D));   // into h_
+            attention(N, proj_.kq_scale());   // into h_
             if (il == 0) dump("fa0", h_, (size_t) N * E);
             for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
                 const int64_t T = std::min<int64_t>(chunk_, N - t0);
@@ -1413,7 +1412,6 @@ private:
     /// Gemma 4's picture (load_gemma4's weights; the stages in the file's header): the rows of tw x th's tokens, a
     /// token 48x48 pixels, read at text positions
     void run_gemma4(const std::vector<float>& pixels, int tw, int th, Rows& out) {
-        constexpr float kLayerNormEps = 1e-5f;   // gemma4uv's LayerNorms: PyTorch's default, as mtmd has it
         const bool vit = proj_.kind == ProjectorKind::gemma4v;
         const int E = proj_.n_embd, H = proj_.n_head, D = proj_.d_head(), P = proj_.patch_size, in = 3 * P * P;
         const int pw = tw / P, ph = th / P, N = pw * ph;
@@ -1430,19 +1428,20 @@ private:
                 for (int y = 0; y < P; ++y) {
                     const float* src = &pixels[c * plane + (size_t) (py * P + y) * tw + (size_t) px * P];
                     for (int x = 0; x < P; ++x)
-                        row[(c * P + y) * P + x] = vit ? __half2float(__float2half(src[x] * 2.0f + -1.0f)) : src[x];
+                        row[(c * P + y) * P + x] =
+                            vit ? __half2float(__float2half(src[x] * kGemma4PixelScale + kGemma4PixelBias)) : src[x];
                 }
         }
         to_device(h_, host_.data(), (size_t) N * in * 4);
         if (!vit)
             k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(h_, patch_norm_[0][0], patch_norm_[0][1], h_, in,
-                                                           kLayerNormEps, false);
+                                                           kGemma4PatchNormEps, false);
         for (int64_t t0 = 0; t0 < N; t0 += chunk_)
             mul(patch_, h_ + t0 * in, std::min<int64_t>(chunk_, N - t0), x_ + t0 * E, E);
         if (!vit) {
             k_bias_act<<<grid1((int64_t) N * E), kThreads, 0, st_>>>(x_, patch_b_, N, E, E, 0);
             k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, patch_norm_[1][0], patch_norm_[1][1], x_, E,
-                                                           kLayerNormEps, false);
+                                                           kGemma4PatchNormEps, false);
         }
         for (int table = 0; table < 2; ++table) {   // the column's rows added, then the row's
             for (int p = 0; p < N; ++p) {
@@ -1455,7 +1454,7 @@ private:
         dump("embed", x_, (size_t) N * E);
         if (!vit) {
             k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, patch_norm_[2][0], patch_norm_[2][1], x_, E,
-                                                           kLayerNormEps, false);
+                                                           kGemma4PatchNormEps, false);
             k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, nullptr, nullptr, x_, E, eps, true);
             project_gemma4(x_, h_, N, out);
             return;
@@ -1488,7 +1487,7 @@ private:
                 k_qkv_g4<<<(unsigned) T, (unsigned) (H * 32), qkv_shared, st_>>>(c32_, l.q_norm, l.k_norm, q16_, k16_,
                                                                                  v16_, cs_, (int) t0, N, H, D, pw, eps);
             }
-            attention(N, 1.0f);   // into h_ (the heads' norms scale the scores)
+            attention(N, proj_.kq_scale());   // into h_
             for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
                 const int64_t T = std::min<int64_t>(chunk_, N - t0);
                 mul(l.o, h_ + t0 * E, T, c32_, E);

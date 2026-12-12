@@ -101,7 +101,8 @@ void read_shape(ProjectorParams& pp, const Keys& k) {
     // (Gemma 4's encoder-free projector has no blocks, so no heads: Google's file names none, unsloth's one)
     const bool blocks = pp.kind != ProjectorKind::gemma4uv;
     if (pp.n_embd <= 0 || pp.patch_size <= 0 ||
-        (blocks && (pp.n_layer < 1 || pp.n_head <= 0 || pp.n_embd % pp.n_head != 0 || pp.n_head_kv != pp.n_head)))
+        (blocks ? pp.n_layer < 1 || pp.n_head <= 0 || pp.n_embd % pp.n_head != 0 || pp.n_head_kv != pp.n_head
+                : pp.n_layer != 0))
         throw std::runtime_error("its tower's sizes are not ones this encoder reads");
     if (pp.gemma4()) {
         // mtmd's for both types: the blocks' output averaged over 3x3 patches (gemma4v), or patches of 3x3 times
@@ -221,6 +222,11 @@ void Projector::read_clips() {
 }
 
 void Projector::check_tower() const {
+    if (gemma4()) {   // the column's position table, then the row's, each n_side rows of the tower's width
+        const TensorInfo* pos = find("v.position_embd.weight");
+        if (pos == nullptr || pos->type != GGML_TYPE_F32 || pos->ne[0] != n_embd || pos->ne[1] < 1 || pos->ne[2] != 2)
+            throw std::runtime_error("its position tables are not two F32 tables of the tower's width");
+    }
     if (kind == ProjectorKind::gemma4v) {   // (the standardization both or neither: E2B's and E4B's have none)
         if (find("mm.input_projection.weight") == nullptr)
             throw std::runtime_error("the projector has no tensor mm.input_projection.weight");

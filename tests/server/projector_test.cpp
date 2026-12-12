@@ -1,7 +1,8 @@
 // The image encoder's reading of a projector's header (lamina/vision/projector.hpp, Projector::open): gemma4v's
 // clipped linears (each limit a scalar beside its matrix, as Gemma 4 E2B's and E4B's towers have them; the audio
 // tower's left alone), the limits another type's tower may not have, gemma4v's standardization, both tensors or
-// neither, and gemma4uv's header without heads (it has no blocks).  The projectors are small GGUF files written here.
+// neither, gemma4uv's header without heads (it has no blocks), and Gemma 4's position tables (two F32 tables of the
+// tower's width).  The projectors are small GGUF files written here.
 // (CPU only.)
 #include "check.hpp"
 
@@ -106,6 +107,17 @@ constexpr int64_t kWidth = 8;   // the tower's width: two heads of four
 Tensor matrix(const std::string& name) { return {name, {kWidth, kWidth}, std::vector<float>(kWidth * kWidth, 0.5f)}; }
 Tensor vec(const std::string& name) { return {name, {kWidth}, std::vector<float>(kWidth, 1.0f)}; }
 Tensor scalar(const std::string& name, float v) { return {name, {1}, {v}}; }
+/// Gemma 4's position tables: the column's and the row's, `side` rows each
+Tensor positions(int64_t side = 4) {
+    return {"v.position_embd.weight", {kWidth, side, 2}, std::vector<float>((size_t) (kWidth * side * 2), 0.0f)};
+}
+
+/// the file's tensor `name` (null: none)
+Tensor* tensor(File& f, const std::string& name) {
+    for (Tensor& t : f.tensors)
+        if (t.name == name) return &t;
+    return nullptr;
+}
 
 /// a gemma4v tower of one block (the norms and the gate mtmd's builder applies), no standardization; `type` another
 /// projector type's name in its place
@@ -120,7 +132,7 @@ File gemma4v(const char* type = "gemma4v") {
               {"clip.vision.patch_size", 16}};
     f.f32s = {{"clip.vision.attention.layer_norm_epsilon", 1e-6f}};
     f.f32_arrays = {{"clip.vision.image_mean", {0.5f, 0.5f, 0.5f}}, {"clip.vision.image_std", {0.5f, 0.5f, 0.5f}}};
-    f.tensors = {matrix("mm.input_projection.weight"), matrix("v.blk.0.attn_q.weight"),
+    f.tensors = {matrix("mm.input_projection.weight"), positions(), matrix("v.blk.0.attn_q.weight"),
                  matrix("v.blk.0.ffn_down.weight")};
     for (const char* n : {"attn_q_norm", "attn_k_norm", "attn_post_norm", "ffn_post_norm"})
         f.tensors.push_back(vec(std::string("v.blk.0.") + n + ".weight"));
@@ -136,7 +148,7 @@ File gemma4uv(uint32_t heads) {
               {"clip.vision.block_count", 0},
               {"clip.vision.projection_dim", 16},
               {"clip.vision.patch_size", 16}};
-    f.tensors = {matrix("mm.input_projection.weight")};
+    f.tensors = {matrix("mm.input_projection.weight"), positions()};
     return f;
 }
 
@@ -193,7 +205,7 @@ int main() {
         CHECK(says(refusal(g, dir / "pair.gguf"), "not one value"));
     }
     {   // another type's tower with limits refused (gemma4uv here, with gemma4v's block)
-        File f = gemma4v("gemma4uv");
+        File f = gemma4uv(1);
         f.tensors.push_back(scalar("v.blk.0.attn_q.input_min", -2.0f));
         CHECK(says(refusal(f, dir / "uv.gguf"), "clipped linears"));
     }
@@ -206,6 +218,25 @@ int main() {
         File f = gemma4v();
         f.u32s[1].second = 0;
         CHECK(says(refusal(f, dir / "headless.gguf"), "sizes are not ones"));
+        File g = gemma4uv(1);   // (its header naming blocks it has not)
+        g.u32s[2].second = 1;
+        CHECK(says(refusal(g, dir / "uv-blocks.gguf"), "sizes are not ones"));
+    }
+    {   // Gemma 4's position tables: two F32 tables of the tower's width, else refused
+        Projector p;
+        File f = gemma4v();
+        tensor(f, "v.position_embd.weight")->ne = {kWidth / 2, 8, 2};
+        tensor(f, "v.position_embd.weight")->v.resize((size_t) (kWidth / 2 * 8 * 2));
+        CHECK(says(refusal(f, dir / "pos-narrow.gguf"), "position tables"));
+        *tensor(f, "v.position_embd.weight") = {
+            "v.position_embd.weight", {kWidth, 8, 1}, std::vector<float>((size_t) (kWidth * 8), 0.0f)};
+        CHECK(says(refusal(f, dir / "pos-one.gguf"), "position tables"));
+        File g = gemma4uv(0);
+        g.tensors.pop_back();
+        CHECK(says(refusal(g, dir / "pos-none.gguf"), "position tables"));
+        g.tensors.push_back(positions(6));
+        g.write(dir / "pos-six.gguf");
+        CHECK(refusal(dir / "pos-six.gguf", p).empty());
     }
     {   // the standardization: both tensors read, one alone refused
         File f = gemma4v();
