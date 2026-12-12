@@ -899,6 +899,41 @@ int main() {
         CHECK(drafts(json::array()) == "  drafts: up to 3 a window");
         CHECK(drafts({"--drafts-per-step", "2"}) == "  drafts: up to 2 a window");
         CHECK(drafts({"--drafts-per-step", "0"}) == "  drafts: none (--drafts-per-step 0)");
+
+        // where the model goes: its card, a split over the cards, none; E2B and E4B on one card; --max-context
+        const std::vector<lamina::GpuInfo> two = {gpu(0, "RTX 5070 Ti", "GPU-b", 16303, 120, true),
+                                                  gpu(1, "RTX 3090", "GPU-a", 24576, 86, false)};
+        auto report = [&](const lamina::ModelFacts& f, json a, std::vector<std::string>& stops) {
+            const json c{
+                {"model", f.path}, {"gpu", json::array({"GPU-a", "GPU-b"})}, {"args", std::move(a)}, {"vision", false}};
+            return report_lines(c, two, f, 100ull << 30, &stops);
+        };
+        auto sized = [&](uint64_t layer) {   // g4 with layers of `layer` bytes
+            lamina::ModelFacts f = g4;
+            f.layer_bytes.assign(6, layer);
+            f.bytes = 6 * layer + (1ull << 30);
+            return f;
+        };
+        std::vector<std::string> st;
+        std::string out = report(sized(1ull << 30), json::array(), st);
+        CHECK(out.find("GPU 1 holds the model (7.0 GiB), its drafter and K and V for about") != std::string::npos &&
+              st.empty());
+        out = report(sized(5ull << 30), json::array(), st);
+        CHECK(out.find("  VRAM: layers 0-") != std::string::npos && out.find("on GPU 1") != std::string::npos &&
+              out.find("on GPU 0") != std::string::npos &&
+              out.find("the last with the embedding and the drafter") != std::string::npos && st.empty());
+        out = report(sized(8ull << 30), json::array(), st);
+        CHECK(out.find("are more than GPU 1 and GPU 0 hold") != std::string::npos && st.size() == 1 &&
+              st[0].find("do not hold the model at 32,768 cells") != std::string::npos);
+        lamina::ModelFacts e2b = sized(5ull << 30);
+        e2b.one_card = true;
+        out = report(e2b, json::array(), st);
+        CHECK(out.find("GPU 1 holds the model") != std::string::npos && st.size() == 1 &&
+              st[0].find("GPU 1 does not hold the model with room for its context") != std::string::npos);
+        lamina::ModelFacts small = sized(1ull << 30);
+        small.one_card = true;   // (on its card, the context past what the card's room holds)
+        out = report(small, {"--max-context", "2000000"}, st);
+        CHECK(st.size() == 1 && st[0].rfind("--max-context 2000000 is past the about", 0) == 0);
     }
 
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards

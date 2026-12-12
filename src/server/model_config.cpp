@@ -612,8 +612,22 @@ private:
     void flash();
     void inkling();
     void gemma4();
+    /// Gemma 4's plan: its cards, their rooms, the layers' costs and the stages over them
+    struct G4Plan {
+        std::string drafter, set;   // the drafter as the start finds it, --max-context
+        double draft_bytes = 0, part = 0, plan_cells = 0, on_card = 0;
+        std::vector<const GpuInfo*> cards;
+        std::vector<uint64_t> rooms, cost;
+        uint64_t last = 0;
+        std::vector<int> ends;
+    };
+    void g4_plan(G4Plan& p) const;
+    void g4_none(const G4Plan& p);
+    void g4_one_card(const G4Plan& p);
+    void g4_split(const G4Plan& p);
     /// Gemma 4's context line, or its stop (`stop`: none fits): `fits` cells, --max-context's `set`
-    void gemma4_context(double fits, const std::string& set, const std::string& stop);
+    void g4_context(double fits, const std::string& set, const std::string& stop);
+    void g4_drafts(const json& probe, const G4Plan& p);
     void ink_split();
     void ink_in_ram();
     void ink_whole();
@@ -624,12 +638,13 @@ private:
     void hy4_drafts();
     void mtp_drafts();
     void pictures();
-    // Inkling 2's figures
+    // a card's reserve, the image encoder's bytes on it; Inkling 2's figures
     double keeps(const GpuInfo& g) const;
     double beside_it(const GpuInfo& g) const { return g.index == enc_gpu ? enc : 0.0; }
     double drafter_at(bool in_ram) const;
     std::string on_others() const;
-    void context(double tokens, const std::string& where) const;
+    void context(double tokens, const std::string& where, const std::string& tail) const;
+    std::string kv_q8_hint(double tokens) const;
     bool shares(int lo, int hi, double& w2, double& kv1, double& kv2) const;
     static std::string kt(double tokens);
     static std::string no(const GpuInfo& g) { return "GPU " + std::to_string(g.index); }
@@ -763,20 +778,24 @@ std::string ModelReport::on_others() const {   // "439K on GPU 0, 730K on GPU 2"
     return s;
 }
 
-void ModelReport::context(double tokens, const std::string& where) const {
-    // the context said plainly: how many of the model's tokens the cards have room for, in thousands, and where; "kv":
-    // "q8_0" stores a token in 17 KiB where FP16 takes 32 (its room: 32/17 more)
+void ModelReport::context(double tokens, const std::string& where, const std::string& tail) const {
+    // the context said plainly: how many of the model's tokens the cards have room for, in thousands, and where; `tail`
+    // after it where they are fewer
     if (tokens >= whole) {
         say("  context: the model's whole context, " + with_commas((int64_t) whole) + " tokens, fits" +
             (where.empty() ? "" : " (room for " + kt(tokens) + ": " + where + ")"));
         return;
     }
     say("  context: about " + kt(tokens) + " of the model's " + with_commas((int64_t) whole) + " tokens fit" +
-        (where.empty() ? "" : " (" + where + ")") +
-        (q8 ? ""
-            : "; with \"kv\": \"q8_0\", which stores a token in about half the memory, " +
-                  (tokens * kKvKibFp16 / kKvKibQ8 >= whole ? std::string("all of them")
-                                                           : "about " + kt(tokens * kKvKibFp16 / kKvKibQ8))));
+        (where.empty() ? "" : " (" + where + ")") + tail);
+}
+
+std::string ModelReport::kv_q8_hint(double tokens) const {
+    // "kv": "q8_0" stores a token in 17 KiB where FP16 takes 32 (its room: 32/17 more)
+    if (q8) return "";
+    const double more = tokens * kKvKibFp16 / kKvKibQ8;
+    return "; with \"kv\": \"q8_0\", which stores a token in about half the memory, " +
+           (more >= whole ? std::string("all of them") : "about " + kt(more));
 }
 
 bool ModelReport::shares(int lo, int hi, double& w2, double& kv1, double& kv2) const {
@@ -846,7 +865,8 @@ void ModelReport::ink_split() {
             std::max(0.0, (first_spare ? r1 - near_ * kv1 : r2 - near_ * kv2) - kInkSplitPromptGiB * kGiB) / per;
         say("  VRAM: layers " + split_layers + " on " + no(*g) + " (" + gib(w2) + "), the other layers on " +
             no(*main) + " (" + gib((double) m.bytes - w2) + "), each card with the context of its own layers");
-        context(near_ + spare + others / per, "");
+        const double tokens = near_ + spare + others / per;
+        context(tokens, "", kv_q8_hint(tokens));
     } else {
         say("  VRAM: layers " + split_layers + " on " + no(*g) + ", the other layers on " +
             (main != nullptr ? no(*main) : std::string("the first card")) +
@@ -878,9 +898,11 @@ void ModelReport::ink_in_ram() {
                          " alone"
                    : "all " + gib(experts) + " of experts, pinned") +
         "; the CPU computes the experts a token needs that the GPU does not hold");
-    context((std::max(0.0, beside - alone) + others) / per, (rooms.empty() ? std::string() : on_others() + ", ") +
-                                                                "up to " + kt(std::max(0.0, beside - alone) / per) +
-                                                                " on " + no(*main) + " in place of experts");
+    const double tokens = (std::max(0.0, beside - alone) + others) / per;
+    context(tokens,
+            (rooms.empty() ? std::string() : on_others() + ", ") + "up to " + kt(std::max(0.0, beside - alone) / per) +
+                " on " + no(*main) + " in place of experts",
+            kv_q8_hint(tokens));
     // (the start's own split: the looped layers on a card after it - the fastest link of those that hold their
     // share - where the first would keep under four fifths of the experts and both cards hold their shares of the
     // fewest cells: 32,768 tokens', a few units' where cards after them take cells)
@@ -907,8 +929,9 @@ void ModelReport::ink_whole() {
         gib((double) m.bytes + drafter + kInkBesideModelGiB * kGiB + beside_it(*main)) + " with its buffers" +
         (drafter > 0 ? " and the drafter" : "") + "), the rest of the card's " + gib((double) main->memory_mib * kMiB) +
         " for the context");
-    context((std::max(0.0, room) + others) / per,
-            kt(room / per) + " on " + no(*main) + (rooms.empty() ? "" : ", " + on_others()));
+    const double tokens = (std::max(0.0, room) + others) / per;
+    context(tokens, kt(room / per) + " on " + no(*main) + (rooms.empty() ? "" : ", " + on_others()),
+            kv_q8_hint(tokens));
 }
 
 void ModelReport::layered() {
@@ -970,7 +993,7 @@ bool ModelReport::qwen_room() {
         (fits                 ? ": its layers go to as few of them as hold them"
          : m.expert_bytes > 0 ? ": the experts they cannot hold stay in RAM"
                               : ""));
-    if (fits && fit_auto) context(ctx, "");
+    if (fits && fit_auto) context(ctx, "", kv_q8_hint(ctx));
     if (!fits && m.expert_bytes == 0)
         stops.push_back("its GPUs do not hold the model at " +
                         (fit_auto ? std::string("any context") : with_commas((int64_t) ctx) + " cells") +
@@ -1008,109 +1031,118 @@ void ModelReport::gemma4() {
     // of its cards that hold them at --max-context's cells, else gemma4::kPlanCells (the engine's plan,
     // lamina/gemma4/split.hpp; E2B and E4B on one card); without --max-context the start takes what the cards' room
     // above their reserves holds, up to the trained context
-    const EngineArgs ea(engine_args(c));
     json probe = c;   // the drafter as the start finds it
     const std::string line = resolve_drafter(probe, m.arch);
-    const std::string draft_file = drafter_arg(engine_args(probe));
+    G4Plan p;
+    p.drafter = drafter_arg(engine_args(probe));
     std::error_code ec;
-    const auto draft_size = draft_file.empty() ? 0 : fs::file_size(u8_path(config_path(c, draft_file)), ec);
-    const double draft_bytes = draft_file.empty() || ec ? 0.0 : (double) draft_size;
+    const auto draft_size = p.drafter.empty() ? 0 : fs::file_size(u8_path(config_path(c, p.drafter)), ec);
+    p.draft_bytes = p.drafter.empty() || ec ? 0.0 : (double) draft_size;
     whole = (double) (m.context > 0 ? m.context : kQwenDefaultCtx);
-    const std::string set = ea.value("--max-context").value_or("");
+    p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
     if (main == nullptr) return;
     read_kept();
-    std::vector<const GpuInfo*> cards;   // (the split's candidates, the main card first)
-    for (const int i : on)
-        if (const GpuInfo* g = gpu_by_index(gpus, i)) cards.push_back(g);
-    if (m.one_card || m.layer_cell_bytes.size() != m.layer_bytes.size()) cards.resize(1);   // (or its layers unread)
     read_encoder(false);   // (its card's VRAM the start finds taken: Gemma 4's engine lends none)
-    const double part = (double) m.full_query_width * 4 * kGemma4PartsPerCell;   // a cell's partial sums, a card
-    const double plan_cells = set.empty() ? std::min(whole, (double) gemma4::kPlanCells) : std::atof(set.c_str());
-    std::vector<uint64_t> rooms_at, cost;   // each card's room past its reserve and the engine's buffers; a layer's
-                                            // bytes
-    for (size_t i = 0; i < cards.size(); ++i) {
-        double reserve =
-            (double) (cards[i]->display || !cards[i]->display_known ? core::kReserveDesktop : core::kReserveHeadless);
-        for (const auto& [name, bytes] : kept)
-            if (name != "auto" && find_gpu(name, gpus) == cards[i]->index) reserve = bytes;
-        if (const auto mib = ea.value("--vram-reserve-mib"); mib && i == 0)
-            reserve = (double) std::atoll(mib->c_str()) * kMiB;
-        rooms_at.push_back((uint64_t) std::max(0.0, (double) cards[i]->memory_mib * kMiB - reserve -
-                                                        kGemma4BesideGiB * kGiB - part * plan_cells -
-                                                        beside_it(*cards[i])));
+    g4_plan(p);
+    if (p.ends.empty() && p.cards.size() > 1) g4_none(p);
+    else if (p.ends.size() == 1 || p.cards.size() == 1) g4_one_card(p);
+    else g4_split(p);
+    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
+    g4_drafts(probe, p);
+}
+
+void ModelReport::g4_plan(G4Plan& p) const {
+    // the split's candidates, the main card first, each card's room past its reserve, the engine's buffers and a
+    // cell's partial sums at the plan's cells, a layer's bytes with its cells, and the stages over them
+    for (const int i : on)
+        if (const GpuInfo* g = gpu_by_index(gpus, i)) p.cards.push_back(g);
+    if (m.one_card || m.layer_cell_bytes.size() != m.layer_bytes.size()) p.cards.resize(1);   // (or its layers unread)
+    p.part = (double) m.full_query_width * 4 * kGemma4PartsPerCell;
+    p.plan_cells = p.set.empty() ? std::min(whole, (double) gemma4::kPlanCells) : std::atof(p.set.c_str());
+    const std::optional<std::string> main_reserve = EngineArgs(engine_args(c)).value("--vram-reserve-mib");
+    for (size_t i = 0; i < p.cards.size(); ++i) {
+        const double reserve =
+            i == 0 && main_reserve ? (double) std::atoll(main_reserve->c_str()) * kMiB : keeps(*p.cards[i]);
+        p.rooms.push_back((uint64_t) std::max(0.0, (double) p.cards[i]->memory_mib * kMiB - reserve -
+                                                       kGemma4BesideGiB * kGiB - p.part * p.plan_cells -
+                                                       beside_it(*p.cards[i])));
     }
     uint64_t layers = 0;
     for (size_t l = 0; l < m.layer_bytes.size(); ++l) {
         layers += m.layer_bytes[l];
-        cost.push_back(m.layer_bytes[l] + m.layer_ring_bytes[l] +
-                       (uint64_t) ((double) m.layer_cell_bytes[l] * plan_cells));
+        p.cost.push_back(m.layer_bytes[l] + m.layer_ring_bytes[l] +
+                         (uint64_t) ((double) m.layer_cell_bytes[l] * p.plan_cells));
     }
-    const uint64_t last = m.bytes - m.host_bytes - layers + (uint64_t) draft_bytes;   // (the embedding, the drafter)
-    const int last_from = draft_file.empty() ? (int) cost.size() - 1 : (int) m.draft_from;   // (last_card_from)
-    std::vector<int> ends = cost.empty() ? std::vector<int>{} : gemma4::split_stages(cost, rooms_at, last, last_from);
-    const double on_card = (double) (m.bytes - m.host_bytes);
-    if (ends.empty() && cards.size() > 1) {   // no split over them holds it
-        std::string names;
-        for (size_t i = 0; i < cards.size(); ++i)
-            names += (i == 0 ? "" : i + 1 == cards.size() ? " and " : ", ") + no(*cards[i]);
-        say("  VRAM: the model (" + gib(on_card) + ")" + (draft_file.empty() ? "" : ", its drafter") +
-            " and K and V for " + with_commas((int64_t) plan_cells) + " tokens are more than " + names + " hold");
-        stops.push_back("its GPUs do not hold the model at " + with_commas((int64_t) plan_cells) +
-                        " cells: another GPU, or a smaller quant of the model");
-    } else if (ends.size() == 1 || cards.size() == 1) {   // one card: the model on it, the context what its room holds
-        const double cell = (double) m.cell_bytes_fp16 + part;
-        const double free_room =
-            (double) rooms_at[0] + part * plan_cells - on_card - draft_bytes - (double) m.ring_bytes;
-        const double fits = cell > 0 ? std::max(0.0, std::floor(free_room / cell)) : 0.0;
-        if (m.host_bytes > 0) say("  RAM: the per-layer inputs' table, " + gib((double) m.host_bytes) + ", pinned");
-        say("  VRAM: " + no(*main) + " holds the model (" + gib(on_card) + ")" +
-            (draft_file.empty() ? "" : ", its drafter") + " and K and V for about " + kt(std::min(fits, whole)) +
-            " tokens (" + std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
-        gemma4_context(fits, set,
-                       no(*main) + " does not hold the model with room for its context: a larger GPU, or another "
-                                   "beside it in its config's \"gpu\"");
-    } else {   // the split: each card its layers, their cells and its share of the partial sums
-        std::string where;
-        double fits = whole;
-        for (size_t i = 0; i < ends.size(); ++i) {
-            const int lo = i == 0 ? 0 : ends[i - 1], hi = ends[i];
-            double weights = i + 1 == ends.size() ? (double) last : 0.0, rings = 0.0, cell = part;
-            for (int l = lo; l < hi; ++l) {
-                weights += (double) m.layer_bytes[(size_t) l];
-                rings += (double) m.layer_ring_bytes[(size_t) l];
-                cell += (double) m.layer_cell_bytes[(size_t) l];
-            }
-            fits = std::min(fits, std::floor(((double) rooms_at[i] + part * plan_cells - weights - rings) / cell));
-            where += (i == 0                 ? ""
-                      : i + 1 == ends.size() ? " and "
-                                             : ", ") +
-                     std::string("layers ") + std::to_string(lo) + "-" + std::to_string(hi - 1) + " on " +
-                     no(*cards[i]) + " (" + gib(weights) + ")";
-        }
-        say("  VRAM: " + where + ", the last with the embedding" + (draft_file.empty() ? "" : " and the drafter") +
-            "; K and V for about " + kt(std::min(std::max(0.0, fits), whole)) + " tokens (" +
-            std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
-        gemma4_context(fits, set, "its GPUs do not hold the model's context");
-    }
-    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
-    const std::string per_step =
-        EngineArgs(engine_args(probe)).value("--drafts-per-step").value_or(std::to_string(gemma4::kDraftsPerStep));
-    if (per_step == "0") say("  drafts: none (--drafts-per-step 0)");
-    else if (draft_file.empty())
-        say(std::string("  drafts: none (no ") + gemma4::kDraftArch +
-            " drafter, unsloth's mtp-*.gguf, beside the model)");
-    else say("  drafts: up to " + per_step + " a window");
+    p.on_card = (double) (m.bytes - m.host_bytes);
+    p.last = m.bytes - m.host_bytes - layers + (uint64_t) p.draft_bytes;   // (the embedding, the drafter)
+    const int last_from = p.drafter.empty() ? (int) p.cost.size() - 1 : (int) m.draft_from;   // (last_card_from)
+    if (!p.cost.empty()) p.ends = gemma4::split_stages(p.cost, p.rooms, p.last, last_from);
 }
 
-void ModelReport::gemma4_context(double fits, const std::string& set, const std::string& stop) {
+void ModelReport::g4_none(const G4Plan& p) {   // no split over its cards holds it
+    std::string names;
+    for (size_t i = 0; i < p.cards.size(); ++i)
+        names += (i == 0 ? "" : i + 1 == p.cards.size() ? " and " : ", ") + no(*p.cards[i]);
+    say("  VRAM: the model (" + gib(p.on_card) + ")" + (p.drafter.empty() ? "" : ", its drafter") +
+        " and K and V for " + with_commas((int64_t) p.plan_cells) + " tokens are more than " + names + " hold");
+    stops.push_back("its GPUs do not hold the model at " + with_commas((int64_t) p.plan_cells) +
+                    " cells: another GPU, or a smaller quant of the model");
+}
+
+void ModelReport::g4_one_card(const G4Plan& p) {   // the model on its card, the context what its room holds
+    const double cell = (double) m.cell_bytes_fp16 + p.part;
+    const double free_room =
+        (double) p.rooms[0] + p.part * p.plan_cells - p.on_card - p.draft_bytes - (double) m.ring_bytes;
+    const double fits = cell > 0 ? std::max(0.0, std::floor(free_room / cell)) : 0.0;
+    if (m.host_bytes > 0) say("  RAM: the per-layer inputs' table, " + gib((double) m.host_bytes) + ", pinned");
+    say("  VRAM: " + no(*main) + " holds the model (" + gib(p.on_card) + ")" +
+        (p.drafter.empty() ? "" : ", its drafter") + " and K and V for about " + kt(std::min(fits, whole)) +
+        " tokens (" + std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
+    g4_context(fits, p.set,
+               no(*main) + " does not hold the model with room for its context: a larger GPU, or another beside it "
+                           "in its config's \"gpu\"");
+}
+
+void ModelReport::g4_split(const G4Plan& p) {   // each card its layers, their cells and its share of the partial sums
+    std::string where;
+    double fits = whole;
+    for (size_t i = 0; i < p.ends.size(); ++i) {
+        const int lo = i == 0 ? 0 : p.ends[i - 1], hi = p.ends[i];
+        double weights = i + 1 == p.ends.size() ? (double) p.last : 0.0, rings = 0.0, cell = p.part;
+        for (int l = lo; l < hi; ++l) {
+            weights += (double) m.layer_bytes[(size_t) l];
+            rings += (double) m.layer_ring_bytes[(size_t) l];
+            cell += (double) m.layer_cell_bytes[(size_t) l];
+        }
+        fits = std::min(fits, std::floor(((double) p.rooms[i] + p.part * p.plan_cells - weights - rings) / cell));
+        where += (i == 0                   ? ""
+                  : i + 1 == p.ends.size() ? " and "
+                                           : ", ") +
+                 std::string("layers ") + std::to_string(lo) + "-" + std::to_string(hi - 1) + " on " + no(*p.cards[i]) +
+                 " (" + gib(weights) + ")";
+    }
+    say("  VRAM: " + where + ", the last with the embedding" + (p.drafter.empty() ? "" : " and the drafter") +
+        "; K and V for about " + kt(std::min(std::max(0.0, fits), whole)) + " tokens (" +
+        std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
+    g4_context(fits, p.set, "its GPUs do not hold the model's context");
+}
+
+void ModelReport::g4_context(double fits, const std::string& set, const std::string& stop) {
     if (fits < 1.0) stops.push_back(stop);
     else if (!set.empty() && std::atof(set.c_str()) > fits)
         stops.push_back("--max-context " + set + " is past the about " + kt(fits) +
                         " tokens its GPUs hold K and V for");
-    else if (set.empty())
-        say(fits >= whole ? "  context: the model's whole context, " + with_commas((int64_t) whole) + " tokens, fits"
-                          : "  context: about " + kt(fits) + " of the model's " + with_commas((int64_t) whole) +
-                                " tokens fit (--max-context N sets fewer)");
+    else if (set.empty()) context(fits, "", fits >= whole ? "" : " (--max-context N sets fewer)");
+}
+
+void ModelReport::g4_drafts(const json& probe, const G4Plan& p) {
+    const std::string per_step =
+        EngineArgs(engine_args(probe)).value("--drafts-per-step").value_or(std::to_string(gemma4::kDraftsPerStep));
+    if (per_step == "0") say("  drafts: none (--drafts-per-step 0)");
+    else if (p.drafter.empty())
+        say(std::string("  drafts: none (no ") + gemma4::kDraftArch +
+            " drafter, unsloth's mtp-*.gguf, beside the model)");
+    else say("  drafts: up to " + per_step + " a window");
 }
 
 void ModelReport::hy4_drafts() {
