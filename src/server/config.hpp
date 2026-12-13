@@ -35,9 +35,11 @@ void split_joined_args(json& cfg);
 void lift_reasoning_effort_arg(json& cfg);
 /// Qwen3.8-Flash-Next's draft layer (`arch` "qwen4exp"), which its model files do not hold: args that name none
 /// (--drafter FILE, or an earlier name of it: artifact/drafter.hpp; of several the last, the others taken out) take
-/// kDraftLayerFile (artifact/draft_layer.hpp) beside the model, else beside the program; a named file that is not
-/// there, or a folder without the earlier layout's files, is taken out of them: the engine starts and generates without
-/// drafts.  The line for the server's window: the file found, or the warning with the download's command; empty when
+/// kDraftLayerFile (artifact/draft_layer.hpp) beside the model, else beside the program, else an MTP head beside the
+/// model (a GGUF of the model's next-token block alone: unsloth's mtp-*.gguf; of several the one of the fewest bytes in
+/// VRAM); a named file that is not there, or a folder without the earlier layout's files, is taken out of them, an MTP
+/// head beside the model drafting in its place, else none: the engine starts and generates without drafts.  The line
+/// for the server's window: the file found, or the warning with the download's command; empty when
 /// the args name a file or a folder of the earlier layout that is there, or the model
 /// is another (Qwen3.6-35B-A3B and Qwen3.8-27B draft with their files' own MTP block), or its file has an MTP block of
 /// its own (Qwen4-35B-A3B's, which the engine drafts with: a named file that is not there is taken out, said)

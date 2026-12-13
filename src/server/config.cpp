@@ -26,6 +26,7 @@
 #include <iterator>
 #include <regex>
 #include <set>
+#include <tuple>
 
 namespace lamina {
 namespace {
@@ -343,6 +344,57 @@ std::filesystem::path find_assistant(const std::filesystem::path& model_dir, con
     return best;
 }
 
+/// What a qwen4exp file's MTP block must share with its model's trunk: the width, the experts, an expert's width and
+/// the trunk's layers (block_count less the next-token layers); empty where one is missing
+std::vector<uint64_t> trunk_facts(const GgufFile& f, const std::string& arch) {
+    std::vector<uint64_t> out;
+    for (const char* k : {".embedding_length", ".expert_count", ".expert_feed_forward_length", ".block_count"}) {
+        const MetaValue* v = f.get(arch + k);
+        if (v == nullptr || !v->is_int()) return {};
+        out.push_back(v->u);
+    }
+    const MetaValue* n = f.get(arch + ".nextn_predict_layers");
+    const uint64_t own = n != nullptr && n->is_int() ? n->u : 0;
+    if (own >= out.back()) return {};
+    out.back() -= own;
+    return out;
+}
+
+/// An MTP head beside the model `model` of architecture `arch`, whose files hold no block of their own: of the GGUF
+/// files in its folder holding a block alone (gguf_mtp_head: unsloth's mtp-*.gguf) that follows the model's trunk, the
+/// one of the fewest bytes in VRAM (its block's: a head's copies of the embedding and the head are not read, the
+/// model's are); empty where none is
+std::filesystem::path find_mtp_head(const std::filesystem::path& model_dir, const std::string& model,
+                                    const std::string& arch) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<uint64_t> trunk;
+    try {
+        trunk = trunk_facts(GgufFile(gguf_split_paths(model, true).front()), arch);
+    } catch (const std::exception&) {
+        return {};
+    }
+    if (trunk.empty()) return {};
+    std::tuple<uint64_t, std::uintmax_t, fs::path> best;   // the block's bytes, the file's, its path
+    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
+        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
+        uint64_t block = 0;
+        try {
+            const GgufFile f(u8_str(e.path()));
+            const MetaValue* a = f.get("general.architecture");
+            if (a == nullptr || a->s != arch || !lamina::gguf_mtp_head(f, arch) || trunk_facts(f, arch) != trunk)
+                continue;
+            for (const TensorInfo& t : f.tensors())
+                if (block_layer(t.name) >= 0) block += tensor_payload_bytes(t);
+        } catch (const std::exception&) {
+            continue;
+        }
+        auto key = std::make_tuple(block, e.file_size(ec), e.path());
+        if (std::get<2>(best).empty() || key < best) best = std::move(key);
+    }
+    return std::get<2>(best);
+}
+
 /// Whether the model file `path` (any of its shards) has an MTP block of its own (`arch`.nextn_predict_layers:
 /// Qwen4-35B-A3B's), which the engine drafts with where no --drafter names a layer
 bool own_mtp_block(const std::string& path, const std::string& arch) {
@@ -410,6 +462,11 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
         why = std::string("no ") + kDraftLayerFile +
               " beside the model or the program, and the config's \"args\" name no "
               "--drafter";
+    }
+    if (const fs::path head = find_mtp_head(model_dir, model_file(cfg), arch); !head.empty()) {
+        args.push_back(lamina::kDrafterFlag);
+        args.push_back(u8_str(head));
+        return "[lamina] draft layer: " + u8_str(head) + ", an MTP head (" + why + ")";
     }
     return "[lamina] WARNING: no draft layer (" + why +
            "): generation runs without its drafts, a verify window a "

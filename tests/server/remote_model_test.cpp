@@ -352,7 +352,7 @@ void test_models_and_beside() {
         listing_of({"m/model.gguf", "m/mmproj-F16.gguf", "m/MMPROJ-x.gguf", "m/dspark-a.gguf", "m/dspark/dspark-b.gguf",
                     "m/mtp.safetensors", "m/config.json", "m/sub/config.json", "m/sub/model-00148-of-00148.safetensors",
                     "m/.hidden/config.json", "m/other.gguf", "n/mmproj.gguf", "m/Lamina-Qwen3.8-Flash-Next-MTP.gguf",
-                    "m/dspark/other.gguf"});
+                    "m/dspark/other.gguf", "m/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "m/MTP/mtp-x.gguf"});
     std::vector<std::string> got = lamina::files_beside(b, "m/model.gguf", {});
     std::vector<std::string> want = {"m/Lamina-Qwen3.8-Flash-Next-MTP.gguf",
                                      "m/MMPROJ-x.gguf",
@@ -360,6 +360,7 @@ void test_models_and_beside() {
                                      "m/dspark-a.gguf",
                                      "m/dspark/dspark-b.gguf",
                                      "m/mmproj-F16.gguf",
+                                     "m/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
                                      "m/mtp.safetensors",
                                      "m/sub/config.json"};
     CHECK(got == want);

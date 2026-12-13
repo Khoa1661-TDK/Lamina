@@ -130,7 +130,8 @@ struct RemoteModel {
 std::vector<RemoteModel> remote_models(const RemoteListing& listing);
 
 /// The listing's files the server reads beside a model whose first shard is `model` (a listing path): in its folder the
-/// image projectors (*mmproj*.gguf), Qwen3.8-Flash-Next's draft layer, Inkling 2's DSpark (dspark-*.gguf, also in a
+/// image projectors (*mmproj*.gguf), Qwen3.8-Flash-Next's draft layer, the MTP heads and Gemma 4's drafters
+/// (mtp-*.gguf), Inkling 2's DSpark (dspark-*.gguf, also in a
 /// dspark/ folder, and mtp.safetensors), and Hy4-flash's DFly2 (the config.json of its folder or of a folder inside
 /// it, the safetensors files beside it) - the files config.cpp and model_config.cpp look for there.  `config_json`:
 /// a folder's config.json as read (or "" where it is not read yet): DFly2's shards are named once it is.

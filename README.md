@@ -40,7 +40,7 @@ download-draft-layer.bat MODEL_FOLDER      (Windows)
 Load with `--drafter <file>` or the configuration line:
 `"--drafter", "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"`
 
-For Flash-Next, `--drafter` does not accept other MTP formats.
+For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) (`mtp-Qwen3.8-Flash-Next-*.gguf`), and the server uses one beside the model when Lamina's layer is not found. Lamina's layer is faster and takes less VRAM.
 
 ### Video pi extension
 

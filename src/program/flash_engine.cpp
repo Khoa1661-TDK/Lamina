@@ -395,9 +395,10 @@ int FlashEngine::read_model() {
                 o.mtp_flag, rv.mtp,
                 flash_next ? std::vector<K>{K::DraftLayer} : std::vector<K>{K::DraftLayer, K::DFlash2},
                 lamina::core::kShapeTitles[shape],
-                flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
-                           : "its MTP block, in the model's file or an mtp-*.gguf of its own, or a DFlash2 block "
-                             "drafter");
+                flash_next
+                    ? (std::string("its draft layer, ") + kDraftLayerFile + ", or its MTP head, an mtp-*.gguf").c_str()
+                    : "its MTP block, in the model's file or an mtp-*.gguf of its own, or a DFlash2 block "
+                      "drafter");
             !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 1;

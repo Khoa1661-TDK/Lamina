@@ -145,18 +145,31 @@ it reads all but BF16 (its experts in BF16).
 has its platform's script beside the programs) downloads `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from
 [eddoursul/Lamina-Qwen3.8-Flash-Next-MTP](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP) into a folder,
 at a pinned revision, checked by its SHA-256 and a broken download resumed. A config whose `args` name no `drafter`
-takes `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from beside the model, else from beside the server, and the server's window
-says which; elsewhere the `args` name it: `"drafter": "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"` (`"mtp"`, its
+takes `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from beside the model, else from beside the server, else one of unsloth's
+[MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) beside the model (below), and the
+server's window says which; elsewhere the `args` name it: `"drafter": "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"` (`"mtp"`, its
 earlier name, still works: `--drafter` is every model's drafter file, `--mtp`, `--dspark` and `--dfly` its earlier names
 on every path, and a model refuses another model's drafter by name, as it does a drafter of a kind no model here
 runs, such as DFlash). A folder of the layer's earlier layout
 (`dense.txt`, `dense.bin`, `experts.bin`, `draft_vocab.bin`), as earlier versions downloaded it to `mtp/rt-distilled`,
-still works as `--drafter`. Flash-Next's server starts without the layer too, when none is found or the named file or
-folder is not there, and warns in its window with the script's command. It then generates a token a verify window, or
+still works as `--drafter`. A named file or folder that is not there gives way to an MTP head beside the model.
+Flash-Next's server starts without the layer too, when neither is found, and warns in its window with the script's
+command. It then generates a token a verify window, or
 prompt lookup's drafts (`--spec-lookup`). On the development PC, new text came at 44-61% of IQ3_S's speed with the layer
 and 50-68% of UD-Q4_K_XL's, an edit that quotes its prompt at 92-96%. The layer's file holds its draft vocabulary, the
 40,525 tokens it proposes from; `tools/mtp_rt.py --gguf <the file> --draft-vocab <ids> --out <new file>` writes one over
 another (`data/draft_vocab_fr.bin`, `draft_vocab_cyrillic.bin`, `tools/draft_vocab.py`).
+
+**unsloth's MTP heads.** `--drafter` also reads each of unsloth's six `mtp-Qwen3.8-Flash-Next-*.gguf` (BF16, Q8_0 and
+Q4_K_M, `shared-` or self-contained): the model's MTP layer as Qwen trained it, without the further training of
+Lamina's layer. Its projections are kept in Q8_0 and its experts as stored (BF16 ones in Q8_0); it drafts through the
+model's own head over the whole vocabulary, so a self-contained file's copies of the embedding and the head are not
+read, and the output head stays whole on the main GPU (`--head-split` has no effect then). Of several beside the model
+the server takes the one that needs the least VRAM: a Q4_K_M head takes 2.1 GiB, the Q8_0 and BF16 ones 2.9 GiB,
+Lamina's layer 1.1 GiB. The server looks beside the model only, not in a folder inside it: put the file from the
+repository's `MTP/` folder next to the model's files. On the development PC the Q4_K_M head generated 9-18% slower than
+Lamina's layer on fixed text (UD-Q4_K_XL: code 167 against 186 tokens/s, thinking 115 against 141, after a 16K-token
+prompt 140 against 172; IQ3_S code 237 against 261), and the Q8_0 and BF16 heads no faster than the Q4_K_M one.
 
 Every key of a config is an option of the command line too ([PARAMETERS.md](PARAMETERS.md#how-options-are-given)), and a value given there
 takes the place of the config file's, the file's that of the preset: `lamina serve -m MODEL.gguf --port 8090

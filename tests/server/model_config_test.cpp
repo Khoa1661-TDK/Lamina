@@ -798,6 +798,44 @@ int main() {
         CHECK(lamina::resolve_draft_layer(g5, "qwen4exp").find("is not there: the model file's MTP block drafts") !=
                   std::string::npos &&
               args(g5).empty());
+        // an MTP head beside a model without a block of its own (unsloth's mtp-*.gguf), where no layer's file is found
+        // or in place of a named one that is not there: of several the one of the fewest bytes in VRAM (its block's;
+        // its copies of the embedding and the head are not read); another trunk's not taken, nor one in a folder
+        const fs::path un = dir / "unsloth";
+        fs::create_directories(un / "MTP", ec);
+        auto flash = [](uint64_t blocks, uint64_t nextn, uint64_t width) {
+            return std::vector<fixture::Kv>{fixture::str("general.architecture", "qwen4exp"),
+                                            fixture::u32("qwen4exp.block_count", blocks),
+                                            fixture::u32("qwen4exp.nextn_predict_layers", nextn),
+                                            fixture::u32("qwen4exp.embedding_length", width),
+                                            fixture::u32("qwen4exp.expert_count", 512),
+                                            fixture::u32("qwen4exp.expert_feed_forward_length", 640)};
+        };
+        fixture::write(un / "m.gguf", flash(48, 0, 2560), {{"blk.0.attn_q.weight", {32}, 0, 1}});
+        const fs::path whole = (un / "mtp-m-Q8_0.gguf").lexically_normal();
+        fixture::write(whole, flash(49, 1, 2560),
+                       {{"blk.48.ffn_gate_exps.weight", {64}, 0, 1}, {"token_embd.weight", {1024}, 0, 2}});
+        fixture::write(un / "mtp-m-shared-BF16.gguf", flash(49, 1, 2560),
+                       {{"blk.48.ffn_gate_exps.weight", {128}, 0, 1}});
+        fixture::write(un / "mtp-other.gguf", flash(41, 1, 2048), {{"blk.40.ffn_gate_exps.weight", {8}, 0, 1}});
+        fixture::write(un / "MTP" / "mtp-m-Q4_K_M.gguf", flash(49, 1, 2560),
+                       {{"blk.48.ffn_gate_exps.weight", {8}, 0, 1}});
+        json g6 = {{"model", (un / "m.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_draft_layer(g6, "qwen4exp") ==
+                  "[lamina] draft layer: " + whole.string() + ", an MTP head (no " + lamina::kDraftLayerFile +
+                      " beside the model or the program, and the config's \"args\" name no --drafter)" &&
+              (args(g6) == std::vector<std::string>{"--drafter", whole.string()}));
+        json g7 = {{"model", (un / "m.gguf").string()}, {"args", {"--drafter", gone.string()}}};
+        CHECK(lamina::resolve_draft_layer(g7, "qwen4exp") == "[lamina] draft layer: " + whole.string() +
+                                                                 ", an MTP head (--drafter " + gone.string() +
+                                                                 " is not there)" &&
+              (args(g7) == std::vector<std::string>{"--drafter", whole.string()}));
+        // the layer's file comes first
+        fs::copy_file(layer, un / lamina::kDraftLayerFile, ec);
+        json g8 = {{"model", (un / "m.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_draft_layer(g8, "qwen4exp").find(lamina::kDraftLayerFile) != std::string::npos &&
+              (args(g8) ==
+               std::vector<std::string>{"--drafter", (un / lamina::kDraftLayerFile).lexically_normal().string()}));
 
         // Hy4-flash's DFly2: a shard of model.dfly_layers.* with the checkpoint's config.json beside it, found beside
         // the model, else in a folder inside the model's (not a
