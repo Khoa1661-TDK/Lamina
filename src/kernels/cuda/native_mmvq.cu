@@ -30,6 +30,7 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/nemo_prompt.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -953,6 +954,19 @@ native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const void* __
         il_group<I, NC, R>(w, x, y, bpr, n_out, grp * R, lane, kqs, nm);
 }
 
+// Prompt activations are already packed in position-major order.
+// Reuse the exact interleaved Q8_0 reduction across all eight-row tiles.
+__global__ void __launch_bounds__(128) nemo_q80_kernel(const block_q8_0* w, const int* packed,
+                                                       float* y, int nb, int outputs) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= outputs) return;
+    const int lane = threadIdx.x % 32;
+    const int* q = packed + blockIdx.y * 72 * nb;
+    const Q81Il<8, true> x{q, reinterpret_cast<const float*>(q + 64 * nb), nb};
+    il_group<IlQ80, 8, 1>(w, x, y + blockIdx.y * 8 * outputs, nb, outputs, row, lane,
+                          IlQ80::F::kqs(lane), (nb + 7) / 8);
+}
+
 // Several products a launch: a warp takes a row group of the job its index falls in.  The sums are il_group's.
 struct MmvqIlJobTable {
     const void* w[kMmvqJobs];
@@ -1065,6 +1079,14 @@ void launch_check() {
 }   // namespace
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
+void nemo_q80_prompt(const void* weights, const void* packed, float* y, int width, int outputs, int rows,
+                     void* stream) {
+    const dim3 grid((outputs + 3) / 4, rows / 8);
+    nemo_q80_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const block_q8_0*>(weights), static_cast<const int*>(packed), y, width / 32, outputs);
+    launch_check();
+}
+
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {

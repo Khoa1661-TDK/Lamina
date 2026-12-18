@@ -700,6 +700,7 @@ std::string model_file_problem(const std::string& path, const FileCheckOptions& 
             case ModelFamily::Qwen35: return qwen35_file_problem(GgufModel(shards));
             case ModelFamily::HyV4Flash: return hy4_file_problem(GgufModel(shards), o);
             case ModelFamily::Inkling2: return inkling2_file_problem(GgufModel(shards), o);
+            case ModelFamily::NemoChonk: return {};
             default: return flash_file_problem(shards, o);
         }
     } catch (const std::exception& e) {

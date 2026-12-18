@@ -70,6 +70,14 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                       .lends_main_only = "Inkling 2's engine lends on its own GPU alone",
                                       .drafts = DraftSource::kDSpark,
                                       .expert_tiers = false};
+    static const json nemo_card = {{"temperature", 1.0}, {"top_p", 1.0}, {"min_p", 0.005}};
+    static const FamilyFacts nemochonk{.served_name = "nemochonk-nano",
+                                       .preset = "nemochonk-nano-iq3_xxs",
+                                       .sampling_thinking = nemo_card,
+                                       .sampling_plain = nemo_card,
+                                       .lends_main_only = "NemoChonk's engine lends on its main GPU alone",
+                                       .drafts = DraftSource::kMtpBlock,
+                                       .expert_tiers = true};
     static const FamilyFacts unknown{.served_name = "qwen3.8-flash-next",
                                      .preset = "",
                                      .sampling_thinking = none,
@@ -83,6 +91,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
         case ModelFamily::Qwen35: return qwen38;
         case ModelFamily::HyV4Flash: return hy4;
         case ModelFamily::Inkling2: return inkling2;
+        case ModelFamily::NemoChonk: return nemochonk;
         case ModelFamily::Unknown: break;
     }
     return unknown;

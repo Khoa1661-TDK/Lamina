@@ -1077,6 +1077,10 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(expert_grouped_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
   target_link_libraries(expert_grouped_parity PRIVATE lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
   add_test(NAME expert_grouped_parity COMMAND expert_grouped_parity)
+  add_executable(nemo_prompt_parity tests/kernels/nemo_prompt_parity.cpp)
+  target_include_directories(nemo_prompt_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} src/nemochonk)
+  target_link_libraries(nemo_prompt_parity PRIVATE lamina_nemochonk lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
+  add_test(NAME nemo_prompt_parity COMMAND nemo_prompt_parity)
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
   add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
@@ -1123,6 +1127,17 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
   target_link_libraries(lamina_program PUBLIC lamina_hy4)
   target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_HY4=1)
+
+  # Mistral 5 / NemoChonk Nano (GGUF architecture nemochonk): 3-tier MoE (GPU0 + peer GPU1 + CPU AVX2) + MTP.
+  add_library(lamina_nemochonk STATIC src/nemochonk/nemo_kernels.cu src/nemochonk/nemo_attn.cu
+              src/nemochonk/nemo_load.cpp src/nemochonk/nemo_engine.cpp src/nemochonk/nemo_serve.cpp)
+  target_include_directories(lamina_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(lamina_nemochonk PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io
+                        lamina_engine CUDA::cudart_static)
+  target_compile_options(lamina_nemochonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+  target_link_libraries(lamina_program PUBLIC lamina_nemochonk)
+  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_NEMOCHONK=1)
 
   # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
   # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).

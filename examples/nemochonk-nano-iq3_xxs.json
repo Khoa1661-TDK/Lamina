@@ -1,0 +1,21 @@
+{
+  "model": "../Lamina-data/models/nemochonk-nano-heretic-iq3_xxs/NemoChonk-Nano-95B-A7B-Heretic-IQ3_XXS.gguf",
+  "gpu": [
+    "auto",
+    "auto"
+  ],
+  "args": {
+    "max-context": 262144,
+    "kv": "fp8",
+    "drafts-per-step": 1
+  },
+  "cwd": "..",
+  "model_name": "nemochonk-nano-iq3_xxs",
+  "port": 8080,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  },
+  "log": "./lamina-nemochonk-nano.log"
+}

@@ -687,8 +687,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
       force(std::move(force_)), sink(sink_),
-      parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
-                                svc.tok.form.compact_think())),
+      parser(make_output_parser(svc.tok.form, p.thinking, tools_, true, svc.opt.tool_call_recovery)),
       detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
       rt(par ? own_rate : svc.rate), request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -727,7 +726,13 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     const std::vector<std::string> stop_list = stop_strings(sampling);
     if (!stop_list.empty()) stops.emplace(stop_list);
     if (force && !thinking) {
-        opening = parser->feed(s.tok.form.to_parser(*force));
+        if (s.tok.form.nemo_tools()) {
+            // The same native token boundaries as the prefix appended in prepare().
+            for (int32_t id : s.tok.encode(s.tok.form.to_model(*force, false), true))
+                for (auto& ev : parser->feed(detok.push(id))) opening.push_back(std::move(ev));
+        } else {
+            opening = parser->feed(s.tok.form.to_parser(*force));
+        }
         force.reset();
     }
     if (p.media) {   // the request's pictures, taken over (outer_finally gives them back)

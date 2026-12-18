@@ -137,4 +137,60 @@ void native_expert_rows_out(const float* rows, const int32_t* n_groups, const in
                             const int32_t* ent_dst, int64_t n_embd, int64_t max_rows, float* const* out,
                             uint32_t* const* flag, const int32_t* ring, unsigned* counter, void* stream);
 
+// NemoChonk fused grouped MoE (up + clamped_relu2 -> Q8_1, then down -> out) in 2 kernel launches.
+inline constexpr int kNemoMaxGrouped = 40;
+struct NemoExpertBatch {
+    const uint8_t* up[kNemoMaxGrouped];
+    const uint8_t* dn[kNemoMaxGrouped];
+    int32_t tok[kNemoMaxGrouped];
+    int32_t dst[kNemoMaxGrouped];
+    int32_t count = 0;
+};
+// Position-major Q8_1 for groups of eight prompt rows. Scratch is
+// rows * (width / 32) * 36 bytes, aligned to 16. Rows must be a multiple of 8.
+void nemo_pack_prompt(const float* x, void* packed, int width, int rows, void* stream);
+void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, int width, int outputs,
+                       int rows, void* stream);
+
+// Interleaved 2-column Q8_1 packing (optionally writing plain Q8_1 and/or applying clamped_relu2)
+// and bit-exact 2-column dense IQ3_XXS / IQ2_S / IQ3_S GEMV for decode verify.
+void nemo_pack_pair(const float* x, void* packed, int width, void* plain_q8_1, bool relu2, void* stream);
+void nemo_pair_dense(int type, const void* w, const void* packed, float* y, int width, int outputs, void* stream,
+                     bool soa = false);
+
+// Deduplicated 2-token grouped IQ3_XXS MoE batch: each entry holds 1 or 2 tokens sharing one expert.
+inline constexpr int kNemoMaxDedup = 20;
+struct NemoDedupBatch {
+    const uint8_t* up[kNemoMaxDedup];
+    const uint8_t* dn[kNemoMaxDedup];
+    int32_t tok0[kNemoMaxDedup];
+    int32_t tok1[kNemoMaxDedup];   // -1 if only 1 token uses this expert
+    int32_t dst0[kNemoMaxDedup];
+    int32_t dst1[kNemoMaxDedup];
+    int32_t hq0[kNemoMaxDedup];
+    int32_t hq1[kNemoMaxDedup];
+    int32_t count = 0;
+};
+void nemo_grouped_iq3_xxs_dedup(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoDedupBatch& batch,
+                                const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa = false);
+
+// Each run of cols consecutive slots shares weights. Up maps 768 -> 4096
+// from batch.tok, down maps 4096 -> 768 to batch.dst. cols = 1, 2, 4 or 8.
+void nemo_prompt_iq3_xxs(const NemoExpertBatch& batch, int cols, bool up, const void* xq, float* y, void* stream,
+                         bool soa = false);
+// Prompt-only tiles for IQ3_XXS experts staged from the CPU. A tile
+// addresses up to eight consecutive Q8_K rows and one resident matrix.
+struct NemoColdTile {
+    const uint8_t* weights;
+    int first, count;
+};
+void nemo_cold_iq3_xxs(const NemoColdTile* tiles, int ntiles, const void* q8k,
+                       bool up, float* output, void* stream);
+
+bool nemo_grouped_supported(int up_type, int down_type) noexcept;
+void nemo_grouped_moe(int up_type, int down_type, size_t up_row, size_t down_row, int n_lat, int n_ff,
+                      const NemoExpertBatch& batch, const void* x_q8_1, void* h_q8_1, float* out, void* stream,
+                      bool soa = false);
+void nemo_clamped_relu2_q8_1(const float* x, int64_t n, void* y_q8_1, void* stream);
+
 }   // namespace lamina::kernels

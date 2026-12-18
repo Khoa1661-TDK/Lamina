@@ -296,12 +296,83 @@ size_t match_gpt4o(const Text& t, size_t p, size_t e) {
     return match_spaces(t, p, e);
 }
 
+// Tekken-num3 (Mistral 5 / NemoChonk): cased words without English contractions, right-aligned 3-digit numbers.
+Cuts split_tekken(const Text& t) {
+    Cuts cuts{0};
+    const size_t e = t.size();
+    auto upper = [&](size_t i) { return i < e && (t.cls[i] & kUp) != 0; };
+    auto lower = [&](size_t i) { return i < e && ((t.cls[i] & kLet) != 0) && !upper(i); };
+    auto other = [&](size_t i) { return i < e && !(t.cls[i] & (kWs | kLet | kNum)); };
+    auto upper_lower = [&](size_t r) -> size_t {
+        size_t u = r;
+        while (upper(u)) ++u;
+        for (size_t s = u + 1; s-- > r;) {
+            if (!lower(s)) continue;
+            size_t w = s + 1;
+            while (lower(w)) ++w;
+            return w;
+        }
+        return 0;
+    };
+    auto upper_then = [&](size_t r) -> size_t {
+        if (!upper(r)) return 0;
+        size_t w = r + 1;
+        while (upper(w)) ++w;
+        while (lower(w)) ++w;
+        return w;
+    };
+    for (size_t p = 0; p < e;) {
+        // Right-aligned 3-digit groups for numbers
+        if (t.cls[p] & kNum) {
+            size_t end = p + 1;
+            while (end < e && (t.cls[end] & kNum)) ++end;
+            const size_t rem = (end - p) % 3;
+            size_t cur = p;
+            if (rem > 0) {
+                cur += rem;
+                cuts.push_back(cur);
+            }
+            while (cur < end) {
+                cur += 3;
+                cuts.push_back(cur);
+            }
+            p = end;
+            continue;
+        }
+        const bool lead = !t.nl(p) && !(t.cls[p] & (kLet | kNum));
+        size_t q = lead ? upper_lower(p + 1) : 0;
+        if (q == 0) q = upper_lower(p);
+        if (q == 0 && lead) q = upper_then(p + 1);
+        if (q == 0) q = upper_then(p);
+        if (q != 0) {
+            cuts.push_back(q);
+            p = q;
+            continue;
+        }
+        const size_t r = t.cp[p] == ' ' && other(p + 1) ? p + 1 : p;
+        if (other(r)) {
+            q = r + 1;
+            while (other(q)) ++q;
+            while (q < e && (t.nl(q) || t.cp[q] == '/')) ++q;
+            cuts.push_back(q);
+            p = q;
+            continue;
+        }
+        q = match_spaces(t, p, e);
+        if (q <= p) q = p + 1;
+        cuts.push_back(q);
+        p = q;
+    }
+    return cuts;
+}
+
 }   // namespace
 
 std::optional<PreTokenizer> pre_tokenizer(std::string_view pre) {
     if (pre == "qwen35" || pre == "qwen2" || pre == "qwen3" || pre == "qwen4") return PreTokenizer::Qwen35;
     if (pre == "hy_v4") return PreTokenizer::HyV4;
     if (pre == "inkling2") return PreTokenizer::Gpt4o;
+    if (pre == "tekken-num3" || pre == "tekken") return PreTokenizer::Tekken;
     return std::nullopt;
 }
 
@@ -316,6 +387,7 @@ std::vector<std::string_view> pretokenize(PreTokenizer kind, std::string_view te
             cuts = regex_pass(t, cuts, match_hy4_words);
             break;
         case PreTokenizer::Gpt4o: cuts = regex_pass(t, Cuts{0, t.size()}, match_gpt4o); break;
+        case PreTokenizer::Tekken: cuts = split_tekken(t); break;
     }
     std::vector<std::string_view> out;
     out.reserve(cuts.size());

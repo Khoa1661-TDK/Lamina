@@ -17,6 +17,9 @@
 #if defined(LAMINA_HAVE_INKLING2)
 #include "lamina/inkling2/engine.hpp"
 #endif
+#if defined(LAMINA_HAVE_NEMOCHONK)
+#include "lamina/nemochonk/engine.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -56,6 +59,7 @@ struct Qwen35Line {
     bool qwen35() const { return family == lamina::ModelFamily::Qwen35Moe || family == lamina::ModelFamily::Qwen35; }
     bool hy4() const { return family == lamina::ModelFamily::HyV4Flash; }
     bool inkling2() const { return family == lamina::ModelFamily::Inkling2; }
+    bool nemochonk() const { return family == lamina::ModelFamily::NemoChonk; }
 };
 Qwen35Line qwen35_line(int argc, char** argv) {
     Qwen35Line q;
@@ -290,6 +294,25 @@ int hy4_switch(Qwen35Line& q) {
 }
 #endif
 
+#if defined(LAMINA_HAVE_NEMOCHONK)
+int nemochonk_switch(Qwen35Line& q) {
+    const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
+    const int dev = switch_main_gpu(q.main_gpu, gpus);
+    if (dev < 0) return 2;
+    std::string list = ordinals(other_cards(q, gpus, dev));
+    cudaSetDevice(dev);
+    std::vector<char*>& rest = q.rest;
+    std::string flag = "--tier-gpus";
+    if (!list.empty()) {
+        rest.push_back(flag.data());
+        rest.push_back(list.data());
+    }
+    std::fprintf(stderr, "lamina: NemoChonk Nano (nemochonk) on GPU %d, %s%s%s\n", dev, gpus[(size_t) dev].name.c_str(),
+                 list.empty() ? "" : "; expert tiers on GPUs ", list.c_str());
+    return lamina::nemochonk::run((int) rest.size(), rest.data());
+}
+#endif
+
 #if defined(LAMINA_HAVE_INKLING2)
 /// Inkling 2's switch: the exit code of src/inkling2's path, run on --main-gpu (the
 /// first --gpu card's), made current before its first CUDA call; the other cards hold the cells the main one has no
@@ -423,7 +446,7 @@ int inkling2_switch(Qwen35Line& q) {
 int lamina::program::family_switch(int argc, char** argv) {
 #if defined(LAMINA_HAVE_QWEN35)
     Qwen35Line q = qwen35_line(argc, argv);
-    if (!q.qwen35() && !q.hy4() && !q.inkling2()) return kOwnFile;
+    if (!q.qwen35() && !q.hy4() && !q.inkling2() && !q.nemochonk()) return kOwnFile;
     if (!q.bad.empty()) {
         std::fprintf(stderr, "lamina: %s\n", q.bad.c_str());
         return 2;
@@ -433,6 +456,9 @@ int lamina::program::family_switch(int argc, char** argv) {
 #endif
 #if defined(LAMINA_HAVE_INKLING2)
     if (q.inkling2()) return inkling2_switch(q);
+#endif
+#if defined(LAMINA_HAVE_NEMOCHONK)
+    if (q.nemochonk()) return nemochonk_switch(q);
 #endif
     if (q.qwen35()) return qwen35_switch(q);
 #else
@@ -444,7 +470,7 @@ int lamina::program::family_switch(int argc, char** argv) {
 int lamina::program::family_check(int argc, char** argv) {
 #if defined(LAMINA_HAVE_QWEN35)
     Qwen35Line q = qwen35_line(argc, argv);
-    if (!q.qwen35() && !q.hy4() && !q.inkling2()) return kOwnFile;
+    if (!q.qwen35() && !q.hy4() && !q.inkling2() && !q.nemochonk()) return kOwnFile;
     if (!q.bad.empty()) {
         std::fprintf(stderr, "lamina: %s\n", q.bad.c_str());
         return 2;
@@ -454,6 +480,9 @@ int lamina::program::family_check(int argc, char** argv) {
 #endif
 #if defined(LAMINA_HAVE_INKLING2)
     if (q.inkling2()) return lamina::inkling2::check_args((int) q.rest.size(), q.rest.data());
+#endif
+#if defined(LAMINA_HAVE_NEMOCHONK)
+    if (q.nemochonk()) return lamina::nemochonk::check_args((int) q.rest.size(), q.rest.data());
 #endif
     if (q.qwen35()) return lamina::qwen35::check_args((int) q.rest.size(), q.rest.data());
 #else

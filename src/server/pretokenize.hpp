@@ -28,6 +28,7 @@ enum class PreTokenizer {
     Qwen35,   ///< qwen35 (and qwen2, qwen3, qwen4): letters with their marks, each digit alone
     HyV4,     ///< hy_v4
     Gpt4o,    ///< inkling2
+    Tekken,   ///< tekken-num3 / tekken (Mistral 5 / NemoChonk): cased words without contractions, right-aligned 3-digit numbers
 };
 
 /// the pre-tokenizer of a GGUF's tokenizer.ggml.pre, or nothing for one this server does not run

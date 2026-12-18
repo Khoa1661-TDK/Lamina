@@ -114,6 +114,68 @@ bool parses(const std::string& reply, bool compact, bool thinking, const Got& wa
 }   // namespace
 
 int main() {
+    const auto nemo = lamina::ChatForm::of_template("[INST]x[/INST][THINK]y[/THINK]");
+    CHECK(nemo.thinks_after("[/INST]") == true);
+    CHECK(nemo.to_model("\n</think>\n\n", false) == "[/THINK]");
+    lamina::ChatForm::Pieces pieces(nemo), direct(nemo);
+    std::string reply;
+    for (const char* token : {"[THINK]", "steps", "[/THINK]", "answer"}) reply += pieces.piece(token);
+    CHECK(parses(reply, nemo.compact_think(), true, {"steps", "answer", {}}));
+    CHECK(parses(direct.piece("answer"), nemo.compact_think(), true, {"", "answer", {}}));
+
+    // NemoChonk reads wrapped schemas and emits individual special tokens.
+    const char* native = R"({% for t in tools or [] %}[AVAILABLE_TOOLS]{{ t.function | tojson }}{% endfor %}
+[INST]x[/INST][THINK]y[/THINK][TOOL_CALLS][ARGS])";
+    const auto nf = lamina::ChatForm::of_template(native);
+    CHECK(nf.nemo_tools());
+    CHECK(nf.thinks_after("[/TOOL_RESULTS]") == true);
+    CHECK(nf.to_model("<tool_call>\n<function=", false) == "[TOOL_CALLS]");
+    CHECK(nf.to_model("\n</think>\n\n<tool_call>\n<function=Bash>\n", false) == "[/THINK][TOOL_CALLS]Bash[ARGS]");
+    const auto shell = json::parse(R"([{"name":"Bash","parameters":{"properties":{"command":{"type":"string"}}}}])");
+    const auto rendered = lamina::ChatTemplate(native, nf).render(kUser, shell);
+    CHECK(rendered.find("Bash") != std::string::npos && rendered.find("command") != std::string::npos);
+    auto native_parse = [&](const std::vector<std::string>& tokens, const json& tools, std::string_view reason) {
+        auto parser = lamina::make_output_parser(nf, true, tools, true, false);
+        lamina::ChatForm::Pieces detok(nf);
+        Got g;
+        auto accept = [&](const std::vector<Event>& events) {
+            for (const auto& e : events) {
+                if (e.kind == EventKind::kContent) g.content += e.text;
+                else if (e.kind == EventKind::kReasoning) g.reasoning += e.text;
+                else if (e.kind == EventKind::kToolCall)
+                    g.calls.push_back({{"name", e.call->name}, {"arguments", e.call->arguments}});
+                else CHECK(false);   // never forward incomplete JSON to a client
+            }
+        };
+        for (const auto& token : tokens) accept(parser->feed(detok.piece(token)));
+        accept(parser->finish(reason));
+        return g;
+    };
+    const std::vector<std::string> bash = {"[TOOL_CALLS]", "Ba", "sh", "[ARGS]", R"({"command":)",
+                                           R"("grep -n \"base\\s\\*=\" file"})"};
+    const Got command = native_parse(bash, shell, "stop");
+    CHECK(command.content.empty() && command.reasoning.empty() && command.calls.size() == 1);
+    if (!command.calls.empty())
+        CHECK(command.calls[0]["arguments"]["command"] == R"(grep -n "base\s\*=" file)");
+    CHECK(native_parse(bash, shell, "length").calls.empty());
+    CHECK(native_parse(bash, nullptr, "stop").content.starts_with("[TOOL_CALLS]Bash[ARGS]"));
+    CHECK(native_parse({"[TOOL_", "CALLS]", "Bash", "[ARGS]", "{}"}, shell, "stop").calls.empty());
+    const auto two = native_parse({"[THINK]", "plan", "[/THINK]", "Checking.", "[TOOL_CALLS]", "Bash", "[ARGS]",
+                                   R"({"nested":[1,{"a":"}"}]})", "[TOOL_CALLS]", "Bash", "[ARGS]", "{}"},
+                                  shell, "stop");
+    CHECK(two.reasoning == "plan" && two.content == "Checking." && two.calls.size() == 2);
+    CHECK(native_parse({"[THINK]", "[TOOL_CALLS]", "Bash", "[ARGS]", "{}", "[/THINK]"}, shell, "stop").calls.empty());
+    for (const auto& bad : std::vector<std::vector<std::string>>{
+             {"[TOOL_CALLS]", "Bash", "[ARGS]", R"({"command":"grep -n "base\s\*=" file"})"},
+             {"[TOOL_CALLS]", "Bash", "[ARGS]", R"({"command":"grep \s"})"},
+             {"[TOOL_CALLS]", "Bash", "[ARGS]", "[]"},
+             {"[TOOL_CALLS]", "unknown", "[ARGS]", "{}"}}) {
+        try {
+            native_parse(bad, shell, "stop");
+            CHECK(false);
+        } catch (const lamina::ToolCallError&) {}
+    }
+
     // a request's levels as Qwen's: high is high (Qwen4's own), off and none are no thinking
     CHECK(lamina::effort_kwargs("off") == json({{"enable_thinking", false}}));
     CHECK(lamina::effort_kwargs("none") == json({{"enable_thinking", false}}));

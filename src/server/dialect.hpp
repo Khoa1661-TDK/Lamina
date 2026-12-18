@@ -78,6 +78,8 @@ std::string qwen_to_blocks(std::string_view s, const BlockTags& t, bool in_block
 /// Inkling 2's reasoning_effort (none / low / medium / high, the template's default)
 json block_kwargs(const json& kwargs);
 
+inline constexpr std::string_view kNemoCalls = "[TOOL_CALLS]", kNemoArgs = "[ARGS]";
+
 /// The chat form a template's tags make: Qwen's (the server's own form, its tags as text), Hy4-flash's (Hy4Tags,
 /// translated to Qwen's and back) or a block form (BlockTags, BlockParser's). Whatever the server writes into a prompt
 /// or reads from a reply in the model's form goes through it. Read once with the template (Tokenizer); a Qwen form's
@@ -89,6 +91,7 @@ public:
     static ChatForm of_template(std::string_view source);
     const Hy4Tags* hy4() const { return hy4_ ? &*hy4_ : nullptr; }
     const BlockTags* blocks() const { return blocks_ ? &*blocks_ : nullptr; }
+    bool nemo_tools() const { return nemo_tools_; }
     bool qwen() const { return !hy4_ && !blocks_; }
     /// Qwen's form in its compact flavor (Qwen4's): "<think>" + the reasoning + "</think>" + the answer, no line breaks
     /// around the tags (Qwen3.5's: "<think>\n" ... "\n</think>\n\n"); its template's generation prompt with thinking
@@ -130,12 +133,15 @@ public:
     private:
         const BlockTags* blocks_;
         std::optional<TagTranslator> tr_;
+        bool bracket_think_, first_ = true;
     };
 
 private:
     std::optional<Hy4Tags> hy4_;
     std::optional<BlockTags> blocks_;
     bool compact_ = false;
+    bool nemo_tools_ = false;   ///< [TOOL_CALLS]name[ARGS] followed by a JSON object
+    bool bracket_think_ = false;   ///< NemoChonk emits its own [THINK] after [/INST]
     std::vector<std::string> refused_;   ///< Qwen's effort levels the template refuses (Qwen4's: medium)
 };
 

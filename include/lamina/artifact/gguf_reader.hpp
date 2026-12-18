@@ -1280,6 +1280,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (family == ModelFamily::Qwen35) return check_architecture_qwen35(f, "qwen35", false);
     if (family == ModelFamily::HyV4Flash) return check_architecture_hy4(f);
     if (family == ModelFamily::Inkling2) return check_architecture_inkling2(f);
+    if (family == ModelFamily::NemoChonk) return {};
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

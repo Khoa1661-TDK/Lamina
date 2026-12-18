@@ -886,7 +886,7 @@ void ModelReport::ink_whole() {
 
 void ModelReport::layered() {
     // Hy4-flash, Qwen3.6, Qwen3.8-27B: the layers over the GPUs, the experts they cannot hold in RAM
-    const bool hy4 = family == ModelFamily::HyV4Flash;
+    const bool hy4 = family == ModelFamily::HyV4Flash || family == ModelFamily::NemoChonk;
     double vram = 0;
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * kMiB;

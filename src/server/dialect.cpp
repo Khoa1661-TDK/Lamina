@@ -235,7 +235,12 @@ ChatForm ChatForm::of_template(std::string_view source) {
     if (!f.hy4_) f.blocks_ = BlockTags::from_template(source);
     if (f.qwen()) {
         const std::optional<std::string> off = probe_generation_prompt(source, {{"enable_thinking", false}});
-        f.compact_ = off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd));
+        f.bracket_think_ = source.find("[THINK]") != std::string_view::npos &&
+                           source.find("[/THINK]") != std::string_view::npos &&
+                           source.find("[/INST]") != std::string_view::npos;
+        f.nemo_tools_ = f.bracket_think_ && source.find(kNemoCalls) != std::string_view::npos &&
+                        source.find(kNemoArgs) != std::string_view::npos;
+        f.compact_ = f.bracket_think_ || (off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd)));
         for (const char* level : kQwenEfforts)
             if (!probe_generation_prompt(source, {{"reasoning_effort", level}})) f.refused_.emplace_back(level);
         if (f.refused_.size() == std::size(kQwenEfforts)) f.refused_.clear();   // it renders none: as it is
@@ -250,7 +255,21 @@ std::string ChatForm::to_model(std::string_view text, bool in_block) const {
     if (!compact_) return out;
     const std::string close = "\n" + kQwenThinkClose;   // the close of thinking: "\n</think>\n\n"
     for (size_t at = out.find(close); at != std::string::npos; at = out.find(close, at + kThinkEnd.size()))
-        out.replace(at, close.size(), kThinkEnd);
+        out.replace(at, close.size(), bracket_think_ ? "[/THINK]" : kThinkEnd);
+    if (nemo_tools_) {
+        // forced_call opens either a named call or just the list of choices.
+        const size_t at = out.find(kQwenCallOpen);
+        if (at != std::string::npos) {
+            std::string name = out.substr(at + kQwenCallOpen.size());
+            out.resize(at);
+            out += kNemoCalls;
+            if (name.ends_with(">\n")) {
+                name.resize(name.size() - 2);
+                out += name;
+                out += kNemoArgs;
+            }
+        }
+    }
     return out;
 }
 
@@ -313,15 +332,27 @@ std::string ChatForm::video_text(int groups, const std::vector<double>& times) c
 }
 
 std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
+    // The template has no enable_thinking switch. The first reply token decides.
+    if (bracket_think_ && (last_piece == "[/INST]" || last_piece == "[/TOOL_RESULTS]")) return true;
     if (hy4_) return last_piece == hy4_->think_open;   // its last tag says
     return std::nullopt;
 }
 
-ChatForm::Pieces::Pieces(const ChatForm& form) : blocks_(form.blocks()) {
+ChatForm::Pieces::Pieces(const ChatForm& form)
+    : blocks_(form.blocks()), bracket_think_(form.bracket_think_ && !form.nemo_tools_) {
     if (form.hy4_) tr_.emplace(*form.hy4_);
 }
 
 std::string ChatForm::Pieces::piece(std::string_view s) {
+    if (bracket_think_ && !s.empty()) {
+        // The parser starts in reasoning. Only the first token may open it.
+        if (first_) {
+            first_ = false;
+            if (s == "[THINK]") return {};
+            if (s != "[/THINK]") return std::string(kThinkEnd) + std::string(s);
+        }
+        if (s == "[/THINK]") return kQwenThinkClose;
+    }
     if (blocks_) return block_piece(s, *blocks_);
     return tr_ ? tr_->piece(s) : std::string(s);
 }
