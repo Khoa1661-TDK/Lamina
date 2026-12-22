@@ -9,10 +9,57 @@ Supported models:
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (unsloth)
 - [Hy4-flash](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (AngelSlim)
 - [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (unsloth)
+- [NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE](#nemochonk-mxfp4-on-another-pc) (fork branch `nemochonk-mxfp4`)
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
 Support for other quants may be added upon request.
+
+## NemoChonk MXFP4 on another PC
+
+This branch adds NemoChonk MXFP4 support in the `Khoa1661-TDK/Lamina` fork. Upstream release archives do not include it, so build from `nemochonk-mxfp4`. Model weights are separate and require both shards of `NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE` (~51.4 GiB combined) kept together in one directory.
+
+We tested on Linux x86-64 AVX2 with 64 GiB RAM, an SSD, an RTX 3080 Ti 12 GiB main GPU, and an RTX 5060 Ti 16 GiB peer GPU. Minimum memory depends on context length and expert placement. System RAM holds experts that do not fit in VRAM. Only this rig was benchmarked. The CUDA fallback and single NVIDIA GPU paths are unbenchmarked here and require enough VRAM and system RAM for the model and context. Only the first peer GPU is used. Native FP4 on the peer requires CUDA architecture `120` (`sm_120a`), and the runtime probe falls back if unavailable.
+
+| Setup | Expected behavior |
+| --- | --- |
+| Dual supported NVIDIA CUDA GPUs with `sm_120a` FP4 peer | Native FP4 peer experts, with Speed 17 prefill overlap available for eligible prefills >1024 tokens when buffers are available |
+| Dual supported NVIDIA CUDA GPUs without FP4 | Runs with automatic non-FP4 peer fallback and without Speed 17 prefill overlap |
+| One supported NVIDIA CUDA GPU + CPU | Runs without Speed 17 prefill overlap |
+| CPU-only, AMD, or Apple GPU | Unsupported |
+
+Build on Linux after checking GCC, CMake, Ninja, and CUDA toolkit 13 in [docs/SETUP.md](docs/SETUP.md#building). Run `./build.sh portable` if you want a `build-portable/` binary targeting RTX 30/40/50 on compatible systems, then run `./build-portable/lamina` in place of `./build/lamina`.
+
+```bash
+git clone -b nemochonk-mxfp4 https://github.com/Khoa1661-TDK/Lamina.git
+cd Lamina
+nvidia-smi -L
+./build.sh native
+```
+
+Set `MODEL` to the `00001-of-00002` shard and pass `--gpu` in order using unique GPU names or UUIDs from `nvidia-smi -L`.
+
+```bash
+MODEL="/path/to/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
+MAIN_GPU="RTX 3080 Ti"
+PEER_GPU="RTX 5060 Ti"
+
+LAMINA_NEMO_PREFILL=1 LAMINA_NEMO_MIXER_FAST=1 LAMINA_NEMO_LAYER_PREFILL=1 \
+LAMINA_NEMO_PEER_FP4=1 LAMINA_NEMO_FP4_PREFILL=1 LAMINA_NEMO_PEER_OVERLAP=1 \
+LAMINA_NEMO_FAST_CPU=1 LAMINA_NEMO_PREFILL_AVX2=1 LAMINA_NEMO_FP16_MIX=1 \
+LAMINA_NEMO_TAIL_TAPER=1 LAMINA_NEMO_LONG_ATTN=1 LAMINA_NEMO_FINE_STRIPES=1 \
+LAMINA_NEMO_PREALLOC=1 LAMINA_NEMO_SUPER_CHUNK=32768 \
+LAMINA_NEMO_MTP_REUSE=1 LAMINA_NEMO_MTP_CACHE=64 LAMINA_NEMO_LAYER_MIN_ROWS=4 \
+./build/lamina serve -m "$MODEL" --gpu "$MAIN_GPU" --gpu "$PEER_GPU" \
+  --kv fp8 --max-context 32768 --host 127.0.0.1 --port 8082 \
+  --cwd "$PWD" --drafts-per-step 1 --spec-lookup 8
+```
+
+For a single NVIDIA GPU, drop the second `--gpu` flag and set `LAMINA_NEMO_PEER_FP4=0`, `LAMINA_NEMO_FP4_PREFILL=0`, and `LAMINA_NEMO_PEER_OVERLAP=0`. If VRAM is tight, lower `--max-context` first and try `LAMINA_NEMO_SUPER_CHUNK=8192` for less temporary memory.
+
+In another terminal, check readiness with `curl http://127.0.0.1:8082/health`. On a compatible peer, startup logs `peer GPU <id> MXFP4 FP4 tensor cores: enabled (LAMINA_NEMO_PEER_FP4=1)`.
+
+[scripts/serve-nemochonk-peer-fp4.sh](scripts/serve-nemochonk-peer-fp4.sh) and [scripts/systemd/](scripts/systemd/) are machine-specific templates with hardcoded model paths and GPU checks. See [docs/NEMO_SPEED17.md](docs/NEMO_SPEED17.md) for benchmark scope and context capacity versus tested lengths.
 
 ## Requirements
 
