@@ -1,0 +1,23 @@
+[Unit]
+Description=Lamina NemoChonk MXFP4 Inference Server
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/lamina-nemochonk/current
+StateDirectory=lamina-nemochonk
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=LAMINA_NEMO_PEER_EXPERT_CAP=4384
+ExecStartPre=/usr/bin/test -r %h/.local/share/lamina-nemochonk/models/nemochonk-nano-heretic-mxfp4/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf
+ExecStartPre=/usr/bin/test -r %h/.local/share/lamina-nemochonk/models/nemochonk-nano-heretic-mxfp4/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00002-of-00002.gguf
+ExecStartPre=/bin/sh -c '/usr/bin/nvidia-smi --query-gpu=name --format=csv,noheader | /usr/bin/grep -qF "RTX 3080 Ti"'
+ExecStartPre=/bin/sh -c '/usr/bin/nvidia-smi --query-gpu=name --format=csv,noheader | /usr/bin/grep -qF "RTX 5060 Ti"'
+ExecStart=%h/.local/share/lamina-nemochonk/current/scripts/serve-nemochonk-peer-fp4.sh --spec-lookup 8 --log %h/.local/state/lamina-nemochonk/engine.log
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGINT
+TimeoutStopSec=90
+MemoryMax=60G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

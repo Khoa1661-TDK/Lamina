@@ -2250,7 +2250,7 @@ __global__ void repack_iq3_experts_inplace_kernel(uint8_t* __restrict__ base, si
 
 template <bool Relu2>
 __global__ void nemo_tc_pack_act_kernel(const float* __restrict__ x, uint32_t* __restrict__ qs_out,
-                                        float* __restrict__ d_out, int nb, int N) {
+                                        float* __restrict__ d_out, int nb, int N, int dst_off, int stride_n) {
     __shared__ block_q8_1 tmp[8];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2261,8 +2261,9 @@ __global__ void nemo_tc_pack_act_kernel(const float* __restrict__ x, uint32_t* _
     if constexpr (Relu2) v = nemo_clamped_relu2_val(v);
     const Q81Code code = q8_1_warp_block(v, [&] { return tmp + warp; }, lane, lane == 0);
     __syncwarp();
-    if (lane < 8) qs_out[(size_t(kb) * N + tok) * 8 + lane] = get_int_b4(tmp[warp].qs, lane);
-    if (lane == 0) d_out[size_t(kb) * N + tok] = __low2float(code.ds);
+    const int out_tok = dst_off + tok;
+    if (lane < 8) qs_out[(size_t(kb) * stride_n + out_tok) * 8 + lane] = get_int_b4(tmp[warp].qs, lane);
+    if (lane == 0) d_out[size_t(kb) * stride_n + out_tok] = __low2float(code.ds);
 }
 
 template <int TYPE>
@@ -2837,15 +2838,329 @@ void nemo_repack_iq3_experts_inplace(uint8_t* base, int n_experts, size_t down_o
     check("nemo_repack_iq3_experts_inplace/down");
 }
 
+namespace {
+
+// Zero-overhead SOA tile for 32 rows x 1 MXFP4 block (exact 32 * 17 = 544 B, 16-byte aligned).
+struct __align__(16) Mxfp4Tile32 {
+    uint4 qs[32];    // 32 rows x 16 bytes of E2M1 nibble pairs (low: 0..15, high: 16..31)
+    uint8_t e[32];   // 32 E8M0 shared scales
+};
+static_assert(sizeof(Mxfp4Tile32) == 32 * sizeof(block_mxfp4));
+
+template <int NB>
+__global__ void __launch_bounds__(256)
+repack_mxfp4_experts_inplace_kernel(uint8_t* __restrict__ base, size_t mat_off, size_t blob_bytes) {
+    extern __shared__ uint32_t words[];
+    const int tm = blockIdx.x;
+    const int e = blockIdx.y;
+    const int tid = threadIdx.x;
+    constexpr size_t tile_bytes = size_t(32) * NB * sizeof(block_mxfp4);
+    uint8_t* tp = base + size_t(e) * blob_bytes + mat_off + size_t(tm) * tile_bytes;
+
+    // An odd shared row stride avoids a 32-way bank conflict for DOWN.
+    // Both row lengths are multiples of eight bytes, so no vector spans rows.
+    constexpr int row_words = NB * sizeof(block_mxfp4) / 4;
+    for (int i = tid; i < tile_bytes / 8; i += 256) {
+        const uint2 v = reinterpret_cast<const uint2*>(tp)[i];
+        const int j = i * 2 + (i * 2) / row_words;
+        words[j] = v.x;
+        words[j + 1] = v.y;
+    }
+    __syncthreads();
+
+    auto* out = reinterpret_cast<Mxfp4Tile32*>(tp);
+    for (int idx = tid; idx < NB * 32; idx += 256) {
+        const int kb = idx >> 5;
+        const int r = idx & 31;
+        // A 17-byte block spans exactly five words. The clamped shift
+        // selects the high word when the exponent ends a word.
+        const uint32_t* src = words + r * (row_words + 1) + (kb * 17 >> 2);
+        const int shift = (kb & 3) * 8;
+        out[kb].e[r] = uint8_t(src[0] >> shift);
+        out[kb].qs[r] = make_uint4(
+            __funnelshift_rc(src[0], src[1], shift + 8),
+            __funnelshift_rc(src[1], src[2], shift + 8),
+            __funnelshift_rc(src[2], src[3], shift + 8),
+            __funnelshift_rc(src[3], src[4], shift + 8));
+    }
+}
+
+template <int NC, class Q8Cols>
+__device__ __forceinline__ void mxfp4_soa_dot(const Mxfp4Tile32* __restrict__ tp, int lane,
+                                              const Q8Cols& xc, int kb, float acc[NC]) {
+    const uint4 qv = tp->qs[lane];
+    const float dw = e8m0_half(tp->e[lane]);
+    const int2 v[4] = {
+        get_int_from_table_16(int(qv.x), kvalues_mxfp4),
+        get_int_from_table_16(int(qv.y), kvalues_mxfp4),
+        get_int_from_table_16(int(qv.z), kvalues_mxfp4),
+        get_int_from_table_16(int(qv.w), kvalues_mxfp4),
+    };
+    int sumi[NC] = {};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        int qlo[NC], qhi[NC];
+        xc.u(kb, l, qlo);
+        xc.u(kb, l + 4, qhi);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            sumi[c] = LAMINA_DP4A(v[l].x, qlo[c], sumi[c]);
+            sumi[c] = LAMINA_DP4A(v[l].y, qhi[c], sumi[c]);
+        }
+    }
+    float d8[NC];
+    xc.scales(kb, d8);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = fmaf(dw * d8[c], float(sumi[c]), acc[c]);
+}
+
+}   // namespace
+
+void nemo_repack_mxfp4_experts_inplace(uint8_t* base, int n_experts, size_t down_off, size_t blob_bytes, void* stream) {
+    if (n_experts <= 0) return;
+    const auto st = static_cast<cudaStream_t>(stream);
+    // Each of the 32 rows has one extra word of shared memory.
+    constexpr size_t up_smem = 32 * (24 * sizeof(block_mxfp4) + sizeof(uint32_t));
+    repack_mxfp4_experts_inplace_kernel<24><<<dim3(4096 / 32, n_experts), 256, up_smem, st>>>(
+        base, 0, blob_bytes);
+    check("nemo_repack_mxfp4_experts_inplace/up");
+    // DOWN: 768 x 4096 -> 24 tiles, nb=128 -> 69760 B dynamic smem (< 99 KiB on sm_86 / sm_120)
+    constexpr size_t dn_smem = 32 * (128 * sizeof(block_mxfp4) + sizeof(uint32_t));
+    const cudaError_t ae = cudaFuncSetAttribute(repack_mxfp4_experts_inplace_kernel<128>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, int(dn_smem));
+    if (ae != cudaSuccess) cuda_failed("nemo_repack_mxfp4_experts_inplace/attr: %s", cudaGetErrorString(ae));
+    repack_mxfp4_experts_inplace_kernel<128><<<dim3(768 / 32, n_experts), 256, dn_smem, st>>>(
+        base, down_off, blob_bytes);
+    check("nemo_repack_mxfp4_experts_inplace/down");
+}
+
 void nemo_tc_pack_act(const float* x, void* packed, int width, int rows, bool relu2, void* stream) {
     if (width <= 0 || width % 32 != 0 || rows <= 0) refuse("nemo_tc_pack_act: invalid dimensions");
     const int nb = width / 32;
     auto* qs = static_cast<uint32_t*>(packed);
     auto* ds = reinterpret_cast<float*>(qs + size_t(nb) * rows * 8);
     const dim3 grid(nb, (rows + 7) / 8);
-    if (relu2) nemo_tc_pack_act_kernel<true><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, qs, ds, nb, rows);
-    else nemo_tc_pack_act_kernel<false><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, qs, ds, nb, rows);
+    if (relu2) nemo_tc_pack_act_kernel<true><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, qs, ds, nb, rows, 0, rows);
+    else nemo_tc_pack_act_kernel<false><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, qs, ds, nb, rows, 0, rows);
     check("nemo_tc_pack_act");
+}
+
+void nemo_tc_pack_act_slice(const float* x, void* packed, int width, int rows, int dst_off, int total_rows,
+                            bool relu2, void* stream) {
+    if (width <= 0 || width % 32 != 0 || rows <= 0 || dst_off < 0 || dst_off + rows > total_rows)
+        refuse("nemo_tc_pack_act_slice: invalid dimensions");
+    const int nb = width / 32;
+    auto* qs = static_cast<uint32_t*>(packed);
+    auto* ds = reinterpret_cast<float*>(qs + size_t(nb) * total_rows * 8);
+    const dim3 grid(nb, (rows + 7) / 8);
+    if (relu2) nemo_tc_pack_act_kernel<true><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, qs, ds, nb, rows, dst_off, total_rows);
+    else nemo_tc_pack_act_kernel<false><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, qs, ds, nb, rows, dst_off, total_rows);
+    check("nemo_tc_pack_act_slice");
+}
+
+__global__ void __launch_bounds__(256)
+nemo_tc_dense_128x128_q80_soa_kernel(const Q80Tile32* __restrict__ W, int n_blk,
+                                     const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
+                                     float* __restrict__ Y, int M, int N) {
+    const int tm0 = blockIdx.x * 4;
+    const int bm = tm0 * 32;
+    const int bn = blockIdx.y * 128;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = (warp >> 2) * 64;
+    const int wx = (warp & 3) * 32;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int a_tile = warp >> 1;
+    const int a_ah = warp & 1;
+    const int a_row = a_tile * 32 + lane;
+    const int br = tid >> 1;
+    const int bh = (tid & 1) * 4;
+    __shared__ uint32_t sA[2][128][9];
+    __shared__ uint32_t sB[2][128][9];
+    __shared__ float sAd[2][128];
+    __shared__ float sBd[2][128];
+    float acc[4][4][4] = {};
+
+    auto ld = [&](int kb, uint4& xb, float& xbd, uint32_t& aq0, uint32_t& aq1, uint32_t& aq2, uint32_t& aq3, float& ad) {
+        xb = *reinterpret_cast<const uint4*>(Xq + (size_t(kb) * N + bn + br) * 8 + bh);
+        if (bh == 0) xbd = Xd[size_t(kb) * N + bn + br];
+        const Q80Tile32* tp = W + size_t(tm0 + a_tile) * n_blk + kb;
+        aq0 = tp->qs[a_ah * 4 + 0][lane];
+        aq1 = tp->qs[a_ah * 4 + 1][lane];
+        aq2 = tp->qs[a_ah * 4 + 2][lane];
+        aq3 = tp->qs[a_ah * 4 + 3][lane];
+        if (a_ah == 0) ad = __half2float(__ushort_as_half(tp->d[lane]));
+    };
+    auto stf = [&](int st, const uint4& xb, float xbd, uint32_t aq0, uint32_t aq1, uint32_t aq2, uint32_t aq3, float ad) {
+        sB[st][br][bh + 0] = xb.x;
+        sB[st][br][bh + 1] = xb.y;
+        sB[st][br][bh + 2] = xb.z;
+        sB[st][br][bh + 3] = xb.w;
+        if (bh == 0) sBd[st][br] = xbd;
+        sA[st][a_row][a_ah * 4 + 0] = aq0;
+        sA[st][a_row][a_ah * 4 + 1] = aq1;
+        sA[st][a_row][a_ah * 4 + 2] = aq2;
+        sA[st][a_row][a_ah * 4 + 3] = aq3;
+        if (a_ah == 0) sAd[st][a_row] = ad;
+    };
+
+    uint4 xb{};
+    float xbd = 0.0f, ad = 0.0f;
+    uint32_t aq0 = 0, aq1 = 0, aq2 = 0, aq3 = 0;
+    ld(0, xb, xbd, aq0, aq1, aq2, aq3, ad);
+    stf(0, xb, xbd, aq0, aq1, aq2, aq3, ad);
+    __syncthreads();
+
+    for (int kb = 0; kb < n_blk; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (kb + 1 < n_blk) ld(kb + 1, xb, xbd, aq0, aq1, aq2, aq3, ad);
+        uint32_t a[4][4];
+        float ad0[4], ad1[4];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const int r0 = wy + mi * 16 + g;
+            const int r1 = r0 + 8;
+            a[mi][0] = sA[cur][r0][t];
+            a[mi][1] = sA[cur][r1][t];
+            a[mi][2] = sA[cur][r0][t + 4];
+            a[mi][3] = sA[cur][r1][t + 4];
+            ad0[mi] = sAd[cur][r0];
+            ad1[mi] = sAd[cur][r1];
+        }
+        uint32_t b0[4], b1[4];
+        float bd0[4], bd1[4];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int bc = wx + ni * 8 + g;
+            b0[ni] = sB[cur][bc][t];
+            b1[ni] = sB[cur][bc][t + 4];
+            bd0[ni] = sBd[cur][wx + ni * 8 + 2 * t];
+            bd1[ni] = sBd[cur][wx + ni * 8 + 2 * t + 1];
+        }
+        int dm[4][4][4] = {};
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi)
+                iq_mma32(dm[mi][ni], int(a[mi][0]), int(a[mi][1]), int(a[mi][2]), int(a[mi][3]),
+                         int(b0[ni]), int(b1[ni]));
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                acc[mi][ni][0] = fmaf(float(dm[mi][ni][0]), ad0[mi] * bd0[ni], acc[mi][ni][0]);
+                acc[mi][ni][1] = fmaf(float(dm[mi][ni][1]), ad0[mi] * bd1[ni], acc[mi][ni][1]);
+                acc[mi][ni][2] = fmaf(float(dm[mi][ni][2]), ad1[mi] * bd0[ni], acc[mi][ni][2]);
+                acc[mi][ni][3] = fmaf(float(dm[mi][ni][3]), ad1[mi] * bd1[ni], acc[mi][ni][3]);
+            }
+        if (kb + 1 < n_blk) stf(nxt, xb, xbd, aq0, aq1, aq2, aq3, ad);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int r0 = bm + wy + mi * 16 + g;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int c0 = bn + wx + ni * 8 + 2 * t;
+            Y[size_t(c0) * M + r0] = acc[mi][ni][0];
+            Y[size_t(c0 + 1) * M + r0] = acc[mi][ni][1];
+            Y[size_t(c0) * M + r1] = acc[mi][ni][2];
+            Y[size_t(c0 + 1) * M + r1] = acc[mi][ni][3];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+nemo_tc_dense_64x128_q80_soa_kernel(const Q80Tile32* __restrict__ W, int n_blk,
+                                    const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
+                                    float* __restrict__ Y, int M, int N) {
+    const int tm0 = blockIdx.x * 2;
+    const int bm = tm0 * 32;
+    const int bn = blockIdx.y * 128;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = (warp >> 2) * 32;
+    const int wx = (warp & 3) * 32;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int a_tile = warp >> 2;
+    const int a_ah = warp & 3;
+    const int a_row = a_tile * 32 + lane;
+    const int br = tid >> 1;
+    const int bh = (tid & 1) * 4;
+    __shared__ uint32_t sA[2][64][9];
+    __shared__ uint32_t sB[2][128][9];
+    __shared__ float sAd[2][64];
+    __shared__ float sBd[2][128];
+    float acc[2][4][4] = {};
+    auto load_st = [&](int st, int kb) {
+        const uint4 xb = *reinterpret_cast<const uint4*>(Xq + (size_t(kb) * N + bn + br) * 8 + bh);
+        sB[st][br][bh + 0] = xb.x;
+        sB[st][br][bh + 1] = xb.y;
+        sB[st][br][bh + 2] = xb.z;
+        sB[st][br][bh + 3] = xb.w;
+        if (bh == 0) sBd[st][br] = Xd[size_t(kb) * N + bn + br];
+        const Q80Tile32* tp = W + size_t(tm0 + a_tile) * n_blk + kb;
+        sA[st][a_row][a_ah * 2 + 0] = tp->qs[a_ah * 2 + 0][lane];
+        sA[st][a_row][a_ah * 2 + 1] = tp->qs[a_ah * 2 + 1][lane];
+        if (a_ah == 0) sAd[st][a_row] = __half2float(__ushort_as_half(tp->d[lane]));
+    };
+    load_st(0, 0);
+    __syncthreads();
+    for (int kb = 0; kb < n_blk; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (kb + 1 < n_blk) load_st(nxt, kb + 1);
+        uint32_t a[2][4];
+        float ad0[2], ad1[2];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int r0 = wy + mi * 16 + g;
+            const int r1 = r0 + 8;
+            a[mi][0] = sA[cur][r0][t];
+            a[mi][1] = sA[cur][r1][t];
+            a[mi][2] = sA[cur][r0][t + 4];
+            a[mi][3] = sA[cur][r1][t + 4];
+            ad0[mi] = sAd[cur][r0];
+            ad1[mi] = sAd[cur][r1];
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int bc = wx + ni * 8 + g;
+            const uint32_t b0 = sB[cur][bc][t];
+            const uint32_t b1 = sB[cur][bc][t + 4];
+            const float bd0 = sBd[cur][wx + ni * 8 + 2 * t];
+            const float bd1 = sBd[cur][wx + ni * 8 + 2 * t + 1];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int d[4];
+                iq_mma32(d, int(a[mi][0]), int(a[mi][1]), int(a[mi][2]), int(a[mi][3]), int(b0), int(b1));
+                acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
+                acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
+                acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
+                acc[mi][ni][3] = fmaf(float(d[3]), ad1[mi] * bd1, acc[mi][ni][3]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = bm + wy + mi * 16 + g;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int c0 = bn + wx + ni * 8 + 2 * t;
+            Y[size_t(c0) * M + r0] = acc[mi][ni][0];
+            Y[size_t(c0 + 1) * M + r0] = acc[mi][ni][1];
+            Y[size_t(c0) * M + r1] = acc[mi][ni][2];
+            Y[size_t(c0 + 1) * M + r1] = acc[mi][ni][3];
+        }
+    }
 }
 
 void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, int width, int outputs,
@@ -2875,7 +3190,13 @@ void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, 
             else nemo_tc_dense_128x64_kernel<GgmlType::IQ3_S><<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
             break;
         case GgmlType::Q8_0:
-            if (soa) nemo_tc_dense_128x64_soa_kernel<GgmlType::Q8_0><<<grid, 256, 0, st>>>(w, nb, qs, ds, y, outputs, rows);
+            if (soa && outputs >= 4096 && rows >= 512 && (outputs % 128 == 0) && (rows % 128 == 0))
+                nemo_tc_dense_128x128_q80_soa_kernel<<<dim3(outputs / 128, rows / 128), 256, 0, st>>>(
+                    reinterpret_cast<const Q80Tile32*>(w), nb, qs, ds, y, outputs, rows);
+            else if (soa && outputs >= 1024 && rows >= 512 && (outputs % 64 == 0) && (rows % 128 == 0))
+                nemo_tc_dense_64x128_q80_soa_kernel<<<dim3(outputs / 64, rows / 128), 256, 0, st>>>(
+                    reinterpret_cast<const Q80Tile32*>(w), nb, qs, ds, y, outputs, rows);
+            else if (soa) nemo_tc_dense_128x64_soa_kernel<GgmlType::Q8_0><<<grid, 256, 0, st>>>(w, nb, qs, ds, y, outputs, rows);
             else nemo_tc_dense_128x64_kernel<GgmlType::Q8_0><<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
             break;
         default:
@@ -3695,6 +4016,397 @@ void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int3
     check("nemo_tc_moe_down_iq3_xxs");
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256)
+nemo_tc_moe_up_mxfp4_soa_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ tok_ids,
+                                const uint32_t* __restrict__ Xq, const float* __restrict__ Xd, int n_tok,
+                                uint32_t* __restrict__ Hq, float* __restrict__ Hd, int total_rows) {
+    constexpr int nb = 768 / 32;
+
+    const NemoTcMoETile tile = tiles[blockIdx.y];
+    const int tm0 = blockIdx.x * 4;
+    const int bm = tm0 * 32;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = (warp >> 1) * 32;
+    const int wx = (warp & 1) * 16;
+
+    union Smem {
+        struct {
+            uint32_t sA[2][128][9];
+            uint32_t sB[2][32][9];
+            float sAd[2][128];
+            float sBd[2][32];
+        } mma;
+        struct {
+            float out[16][128];
+            block_q8_1 tmp[8];
+        } epi;
+    };
+    __shared__ Smem smem;
+    __shared__ int32_t s_tok[32];
+
+    if (tid < 32) s_tok[tid] = (tid < tile.count) ? tok_ids[tile.row_off + tid] : -1;
+    __syncthreads();
+
+    float acc[2][2][4] = {};
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int b_row = tid >> 3;
+    const int b_w = tid & 7;
+    const int a_tile = warp >> 1;
+    const int a_ah = warp & 1;
+    const int a_row = a_tile * 32 + lane;
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(tile.w);
+
+    auto load_stage = [&](int stage, int kb) {
+        const int gc = s_tok[b_row];
+        if (gc >= 0) {
+            smem.mma.sB[stage][b_row][b_w] = Xq[(size_t(kb) * n_tok + gc) * 8 + b_w];
+            if (b_w == 0) smem.mma.sBd[stage][b_row] = Xd[size_t(kb) * n_tok + gc];
+        } else {
+            smem.mma.sB[stage][b_row][b_w] = 0u;
+            if (b_w == 0) smem.mma.sBd[stage][b_row] = 0.0f;
+        }
+        const Mxfp4Tile32* tp = W + size_t(tm0 + a_tile) * nb + kb;
+        const uint2* qp = reinterpret_cast<const uint2*>(&tp->qs[lane]);
+        const uint2 q2 = qp[a_ah];
+        const int2 v0 = get_int_from_table_16(int(q2.x), kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(int(q2.y), kvalues_mxfp4);
+        const int l0 = a_ah * 2;
+        smem.mma.sA[stage][a_row][l0 + 0] = uint32_t(v0.x);
+        smem.mma.sA[stage][a_row][l0 + 4] = uint32_t(v0.y);
+        smem.mma.sA[stage][a_row][l0 + 1] = uint32_t(v1.x);
+        smem.mma.sA[stage][a_row][l0 + 5] = uint32_t(v1.y);
+        if (a_ah == 0) smem.mma.sAd[stage][a_row] = e8m0_half(tp->e[lane]);
+    };
+
+    load_stage(0, 0);
+    __syncthreads();
+
+    for (int kb = 0; kb < nb; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (kb + 1 < nb) load_stage(nxt, kb + 1);
+        if (wx < tile.count) {
+            uint32_t a_reg[2][4];
+            float ad0[2], ad1[2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = wy + mi * 16 + g;
+                const int r1 = r0 + 8;
+                a_reg[mi][0] = smem.mma.sA[cur][r0][t];
+                a_reg[mi][1] = smem.mma.sA[cur][r1][t];
+                a_reg[mi][2] = smem.mma.sA[cur][r0][t + 4];
+                a_reg[mi][3] = smem.mma.sA[cur][r1][t + 4];
+                ad0[mi] = smem.mma.sAd[cur][r0];
+                ad1[mi] = smem.mma.sAd[cur][r1];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                if (wx + ni * 8 >= tile.count) break;
+                const int bc = wx + ni * 8 + g;
+                const uint32_t b0 = smem.mma.sB[cur][bc][t];
+                const uint32_t b1 = smem.mma.sB[cur][bc][t + 4];
+                const float bd0 = smem.mma.sBd[cur][wx + ni * 8 + 2 * t];
+                const float bd1 = smem.mma.sBd[cur][wx + ni * 8 + 2 * t + 1];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int d[4];
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
+                             int(b0), int(b1));
+                    acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(float(d[3]), ad1[mi] * bd1, acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        if (half == 1 && tile.count <= 16) break;
+        if ((warp & 1) == half) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = wy + mi * 16 + g;
+                const int r1 = r0 + 8;
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const int lc0 = ni * 8 + 2 * t;
+                    const int lc1 = lc0 + 1;
+                    smem.epi.out[lc0][r0] = nemo_clamped_relu2_val(acc[mi][ni][0]);
+                    smem.epi.out[lc1][r0] = nemo_clamped_relu2_val(acc[mi][ni][1]);
+                    smem.epi.out[lc0][r1] = nemo_clamped_relu2_val(acc[mi][ni][2]);
+                    smem.epi.out[lc1][r1] = nemo_clamped_relu2_val(acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int task = it * 8 + warp;
+            const int lr = task >> 2;
+            const int blk = task & 3;
+            const int c = half * 16 + lr;
+            if (c < tile.count) {
+                const float v = smem.epi.out[lr][blk * 32 + lane];
+                const Q81Code code = q8_1_warp_block(v, [&] { return smem.epi.tmp + warp; }, lane, lane == 0);
+                __syncwarp();
+                const int kb_out = (bm >> 5) + blk;
+                const int out_row = tile.row_off + c;
+                if (lane < 8)
+                    Hq[(size_t(kb_out) * total_rows + out_row) * 8 + lane] = get_int_b4(smem.epi.tmp[warp].qs, lane);
+                if (lane == 0) Hd[size_t(kb_out) * total_rows + out_row] = __low2float(code.ds);
+                // All eight readers must finish before the warp overwrites tmp on the next row.
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256)
+nemo_tc_moe_down_mxfp4_soa_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ dst_ids,
+                                  const uint32_t* __restrict__ Hq, const float* __restrict__ Hd, int total_rows,
+                                  float* __restrict__ dst) {
+    constexpr int nb = 4096 / 32;
+
+    const NemoTcMoETile tile = tiles[blockIdx.y];
+    const int tm0 = blockIdx.x * 4;
+    const int bm = tm0 * 32;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = (warp >> 1) * 32;
+    const int wx = (warp & 1) * 16;
+
+    __shared__ uint32_t sA[2][128][9];
+    __shared__ uint32_t sB[2][32][9];
+    __shared__ float sAd[2][128];
+    __shared__ float sBd[2][32];
+    __shared__ int32_t s_dst[32];
+
+    if (tid < 32) s_dst[tid] = (tid < tile.count) ? dst_ids[tile.row_off + tid] : -1;
+    __syncthreads();
+
+    float acc[2][2][4] = {};
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int b_row = tid >> 3;
+    const int b_w = tid & 7;
+    const int a_tile = warp >> 1;
+    const int a_ah = warp & 1;
+    const int a_row = a_tile * 32 + lane;
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(tile.w);
+
+    auto load_stage = [&](int stage, int kb) {
+        if (b_row < tile.count) {
+            const int r_in = tile.row_off + b_row;
+            sB[stage][b_row][b_w] = Hq[(size_t(kb) * total_rows + r_in) * 8 + b_w];
+            if (b_w == 0) sBd[stage][b_row] = Hd[size_t(kb) * total_rows + r_in];
+        } else {
+            sB[stage][b_row][b_w] = 0u;
+            if (b_w == 0) sBd[stage][b_row] = 0.0f;
+        }
+        const Mxfp4Tile32* tp = W + size_t(tm0 + a_tile) * nb + kb;
+        const uint2* qp = reinterpret_cast<const uint2*>(&tp->qs[lane]);
+        const uint2 q2 = qp[a_ah];
+        const int2 v0 = get_int_from_table_16(int(q2.x), kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(int(q2.y), kvalues_mxfp4);
+        const int l0 = a_ah * 2;
+        sA[stage][a_row][l0 + 0] = uint32_t(v0.x);
+        sA[stage][a_row][l0 + 4] = uint32_t(v0.y);
+        sA[stage][a_row][l0 + 1] = uint32_t(v1.x);
+        sA[stage][a_row][l0 + 5] = uint32_t(v1.y);
+        if (a_ah == 0) sAd[stage][a_row] = e8m0_half(tp->e[lane]);
+    };
+
+    load_stage(0, 0);
+    __syncthreads();
+
+    for (int kb = 0; kb < nb; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (kb + 1 < nb) load_stage(nxt, kb + 1);
+        if (wx < tile.count) {
+            uint32_t a_reg[2][4];
+            float ad0[2], ad1[2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = wy + mi * 16 + g;
+                const int r1 = r0 + 8;
+                a_reg[mi][0] = sA[cur][r0][t];
+                a_reg[mi][1] = sA[cur][r1][t];
+                a_reg[mi][2] = sA[cur][r0][t + 4];
+                a_reg[mi][3] = sA[cur][r1][t + 4];
+                ad0[mi] = sAd[cur][r0];
+                ad1[mi] = sAd[cur][r1];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                if (wx + ni * 8 >= tile.count) break;
+                const int bc = wx + ni * 8 + g;
+                const uint32_t b0 = sB[cur][bc][t];
+                const uint32_t b1 = sB[cur][bc][t + 4];
+                const float bd0 = sBd[cur][wx + ni * 8 + 2 * t];
+                const float bd1 = sBd[cur][wx + ni * 8 + 2 * t + 1];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int d[4];
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
+                             int(b0), int(b1));
+                    acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(float(d[3]), ad1[mi] * bd1, acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = bm + wy + mi * 16 + g;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int lc0 = wx + ni * 8 + 2 * t;
+            const int lc1 = lc0 + 1;
+            if (lc0 < tile.count) {
+                const int d0 = s_dst[lc0];
+                dst[size_t(d0) * 768 + r0] = acc[mi][ni][0];
+                dst[size_t(d0) * 768 + r1] = acc[mi][ni][2];
+            }
+            if (lc1 < tile.count) {
+                const int d1 = s_dst[lc1];
+                dst[size_t(d1) * 768 + r0] = acc[mi][ni][1];
+                dst[size_t(d1) * 768 + r1] = acc[mi][ni][3];
+            }
+        }
+    }
+}
+
+template <int NC, bool Up>
+__global__ void __launch_bounds__(256)
+nemo_prompt_mxfp4_soa_kernel(NemoExpertBatch batch, const block_q8_1* __restrict__ x, float* __restrict__ y) {
+    constexpr int K = Up ? 768 : 4096;
+    constexpr int N = Up ? 4096 : 768;
+    constexpr int nb = K / 32;
+    const int tm = blockIdx.x;
+    const int slot = blockIdx.y * NC;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float sRed[NC][8][32];
+
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(Up ? batch.up[slot] : batch.dn[slot]) + size_t(tm) * nb;
+    IndexedQ81Cols<NC> xc;
+#pragma unroll
+    for (int i = 0; i < NC; ++i)
+        xc.rows[i] = x + size_t(Up ? batch.tok[slot + i] : slot + i) * nb;
+
+    float acc[NC] = {};
+    for (int kb = warp; kb < nb; kb += 8) mxfp4_soa_dot<NC>(W + kb, lane, xc, kb, acc);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) sRed[c][warp][lane] = acc[c];
+    __syncthreads();
+
+    if (warp < NC) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sRed[warp][w][lane];
+        y[size_t(Up ? (slot + warp) : batch.dst[slot + warp]) * N + tm * 32 + lane] = sum;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+nemo_grouped_up_mxfp4_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
+                                 const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+    const int tm = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int xb = n_lat / 32;
+    const int hb = n_ff / 32;
+
+    __shared__ float sRed[8][32];
+
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(batch.up[s]) + size_t(tm) * xb;
+    PlainQ81Cols<1> xc{xq + size_t(batch.tok[s]) * xb, xb};
+    float acc[1] = {0.0f};
+    for (int kb = warp; kb < xb; kb += 8) mxfp4_soa_dot<1>(W + kb, lane, xc, kb, acc);
+    sRed[warp][lane] = acc[0];
+    __syncthreads();
+    if (warp == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sRed[w][lane];
+        q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(s) * hb + tm; }, lane, lane == 0);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+nemo_grouped_down_mxfp4_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
+                                   const block_q8_1* __restrict__ hq, float* __restrict__ out) {
+    const int tm = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int hb = n_ff / 32;
+
+    __shared__ float sRed[8][32];
+
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(batch.dn[s]) + size_t(tm) * hb;
+    PlainQ81Cols<1> xc{hq + size_t(s) * hb, hb};
+    float acc[1] = {0.0f};
+    for (int kb = warp; kb < hb; kb += 8) mxfp4_soa_dot<1>(W + kb, lane, xc, kb, acc);
+    sRed[warp][lane] = acc[0];
+    __syncthreads();
+    if (warp == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sRed[w][lane];
+        out[size_t(batch.dst[s]) * n_lat + tm * 32 + lane] = sum;
+    }
+}
+
+}   // namespace
+
+void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
+                          const void* lat_packed, int n_tok, void* hid_packed, int total_rows,
+                          void* stream, bool soa) {
+    if (ntiles <= 0 || total_rows <= 0) return;
+    if (!soa) refuse("nemo_tc_moe_up_mxfp4: requires SOA-repacked experts");
+    const auto* xq = static_cast<const uint32_t*>(lat_packed);
+    const auto* xd = reinterpret_cast<const float*>(xq + size_t(768 / 32) * n_tok * 8);
+    auto* hq = static_cast<uint32_t*>(hid_packed);
+    auto* hd = reinterpret_cast<float*>(hq + size_t(4096 / 32) * total_rows * 8);
+    nemo_tc_moe_up_mxfp4_soa_kernel<<<dim3(4096 / 128, ntiles), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        tiles, tok_ids, xq, xd, n_tok, hq, hd, total_rows);
+    check("nemo_tc_moe_up_mxfp4");
+}
+
+void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
+                            const void* hid_packed, int total_rows, float* dst, void* stream,
+                            bool soa) {
+    if (ntiles <= 0 || total_rows <= 0) return;
+    if (!soa) refuse("nemo_tc_moe_down_mxfp4: requires SOA-repacked experts");
+    const auto* hq = static_cast<const uint32_t*>(hid_packed);
+    const auto* hd = reinterpret_cast<const float*>(hq + size_t(4096 / 32) * total_rows * 8);
+    nemo_tc_moe_down_mxfp4_soa_kernel<<<dim3(768 / 128, ntiles), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        tiles, dst_ids, hq, hd, total_rows, dst);
+    check("nemo_tc_moe_down_mxfp4");
+}
+
 void nemo_pack_prompt(const float* x, void* packed, int width, int rows, void* stream) {
     const dim3 grid(width / 32, rows / 8);
     nemo_pack_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(x, static_cast<int*>(packed), width / 32);
@@ -4030,6 +4742,15 @@ void nemo_grouped_moe(int up_type, int down_type, size_t up_row, size_t down_row
         check("nemo_grouped_moe/down_soa");
         return;
     }
+    if (soa && up_type == GgmlType::MXFP4 && down_type == GgmlType::MXFP4) {
+        nemo_grouped_up_mxfp4_soa_kernel<<<dim3((unsigned)(n_ff / 32), (unsigned)batch.count), 256, 0, s>>>(
+            batch, n_lat, n_ff, xq, hq);
+        check("nemo_grouped_moe/up_mxfp4_soa");
+        nemo_grouped_down_mxfp4_soa_kernel<<<dim3((unsigned)(n_lat / 32), (unsigned)batch.count), 256, 0, s>>>(
+            batch, n_lat, n_ff, hq, out);
+        check("nemo_grouped_moe/down_mxfp4_soa");
+        return;
+    }
     const dim3 g_up((unsigned) (n_ff / 32), (unsigned) batch.count);
     switch (up_type) {
 #define LAMINA_NEMO_UP(T)                                                                                              \
@@ -4315,6 +5036,71 @@ __device__ __forceinline__ void q8_0_soa_dot(const Q80Tile32* tp, int r, const X
     xc.scales(kb, xd);
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = fmaf(float(sumi[c]), dw * xd[c], acc[c]);
+}
+
+// One warp reads two K blocks across 16 adjacent rows. Keep the split4
+// summation tree: combine sub-blocks four apart in the warp, then two
+// apart and one apart in shared memory, then add the four warp groups.
+__global__ void __launch_bounds__(512)
+nemo_pair_dense_q8_16_kernel(const Q80Tile32* __restrict__ w, const int* __restrict__ q,
+                             float* __restrict__ y, int width, int outputs) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = lane & 15;
+    const int out = blockIdx.x * 16 + row;
+    const int nb = width / 32;
+    const Q81Il<2, true> x{q, reinterpret_cast<const float*>(q + 16 * nb), nb};
+    const Q80Tile32* W = w + size_t(out >> 5) * nb;
+    const int start = 8 * (warp >> 2) + (warp & 3) + 4 * (lane >> 4);
+    float acc[2]{};
+    for (int kb = start; kb < nb; kb += 32) q8_0_soa_dot<2>(W + kb, out & 31, x, kb, acc);
+    __shared__ float partial[16][2][16];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], 16);
+        if (lane < 16) partial[warp][c][row] = acc[c];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int col = lane >> 4;
+        float sums[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * i;
+            sums[i] = (partial[j][col][row] + partial[j + 2][col][row]) +
+                      (partial[j + 1][col][row] + partial[j + 3][col][row]);
+        }
+        y[col * outputs + out] = sums[0] + sums[1] + sums[2] + sums[3];
+    }
+}
+
+// Verify three or four rows per weight read. Match the one-column MMVQ
+// reduction exactly, including the order of the final four additions.
+template <int NC>
+__global__ void __launch_bounds__(128)
+nemo_multi_q8_soa_kernel(const Q80Tile32* __restrict__ w, const block_q8_1* __restrict__ q,
+                         float* __restrict__ y, int nb, int outputs) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 4 + (lane & 3);
+    const PlainQ81Cols<NC> x{q, nb};
+    float acc[NC]{};
+    if (row < outputs) {
+        const Q80Tile32* W = w + size_t(row >> 5) * nb;
+        for (int kb = warp * 8 + (lane >> 2); kb < nb; kb += 32)
+            q8_0_soa_dot<NC>(W + kb, row & 31, x, kb, acc);
+    }
+    __shared__ float partial[4][NC * 4];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int off = 16; off >= 4; off >>= 1) acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], off);
+        if (lane < 4) partial[warp][4 * c + lane] = acc[c];
+    }
+    __syncthreads();
+    const int t = threadIdx.x;
+    if (t < NC * 4 && row < outputs)
+        y[(t >> 2) * outputs + row] = partial[0][t] + partial[1][t] + partial[2][t] + partial[3][t];
 }
 
 // Fast SOA pair decode: 4 warps/CTA (128 threads), all 4 warps split kbx%4 on 4 rows x 8 subs (M/4 CTAs).
@@ -4631,6 +5417,104 @@ nemo_grouped_down_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int 
     }
 }
 
+__global__ void __launch_bounds__(256)
+nemo_grouped_up_mxfp4_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int n_ff,
+                                       const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+    const int tm = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int xb = n_lat / 32;
+    const int hb = n_ff / 32;
+    const int t0 = batch.tok0[s];
+    const int t1 = batch.tok1[s];
+
+    __shared__ float sRed0[8][32];
+    __shared__ float sRed1[8][32];
+
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(batch.up[s]) + size_t(tm) * xb;
+    if (t1 < 0) {
+        PlainQ81Cols<1> xc{xq + size_t(t0) * xb, xb};
+        float acc[1] = {0.0f};
+        for (int kb = warp; kb < xb; kb += 8) mxfp4_soa_dot<1>(W + kb, lane, xc, kb, acc);
+        sRed0[warp][lane] = acc[0];
+        __syncthreads();
+        if (warp == 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sRed0[w][lane];
+            q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq0[s]) * hb + tm; }, lane, lane == 0);
+        }
+    } else {
+        TwoTokQ81 xp{xq + size_t(t0) * xb, xq + size_t(t1) * xb};
+        float acc[2] = {0.0f, 0.0f};
+        for (int kb = warp; kb < xb; kb += 8) mxfp4_soa_dot<2>(W + kb, lane, xp, kb, acc);
+        sRed0[warp][lane] = acc[0];
+        sRed1[warp][lane] = acc[1];
+        __syncthreads();
+        if (warp == 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sRed0[w][lane];
+            q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq0[s]) * hb + tm; }, lane, lane == 0);
+        } else if (warp == 1) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sRed1[w][lane];
+            q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq1[s]) * hb + tm; }, lane, lane == 0);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+nemo_grouped_down_mxfp4_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int n_ff,
+                                         const block_q8_1* __restrict__ hq, float* __restrict__ out) {
+    const int tm = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int hb = n_ff / 32;
+    const int t1 = batch.tok1[s];
+
+    __shared__ float sRed0[8][32];
+    __shared__ float sRed1[8][32];
+
+    const Mxfp4Tile32* W = reinterpret_cast<const Mxfp4Tile32*>(batch.dn[s]) + size_t(tm) * hb;
+    if (t1 < 0) {
+        PlainQ81Cols<1> xc{hq + size_t(batch.hq0[s]) * hb, hb};
+        float acc[1] = {0.0f};
+        for (int kb = warp; kb < hb; kb += 8) mxfp4_soa_dot<1>(W + kb, lane, xc, kb, acc);
+        sRed0[warp][lane] = acc[0];
+        __syncthreads();
+        if (warp == 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sRed0[w][lane];
+            out[size_t(batch.dst0[s]) * n_lat + tm * 32 + lane] = sum;
+        }
+    } else {
+        TwoTokQ81 hp{hq + size_t(batch.hq0[s]) * hb, hq + size_t(batch.hq1[s]) * hb};
+        float acc[2] = {0.0f, 0.0f};
+        for (int kb = warp; kb < hb; kb += 8) mxfp4_soa_dot<2>(W + kb, lane, hp, kb, acc);
+        sRed0[warp][lane] = acc[0];
+        sRed1[warp][lane] = acc[1];
+        __syncthreads();
+        if (warp == 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sRed0[w][lane];
+            out[size_t(batch.dst0[s]) * n_lat + tm * 32 + lane] = sum;
+        } else if (warp == 1) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += sRed1[w][lane];
+            out[size_t(batch.dst1[s]) * n_lat + tm * 32 + lane] = sum;
+        }
+    }
+}
+
 }   // namespace
 
 void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
@@ -4650,7 +5534,15 @@ void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* 
             nemo_iq_mmvq_soa_kernel<GgmlType::IQ3_S><<<grid, 128, 0, s>>>(weights, xq, y, n_in, n_out);
             break;
         case GgmlType::Q8_0:
-            nemo_iq_mmvq_soa_kernel<GgmlType::Q8_0><<<grid, 128, 0, s>>>(weights, xq, y, n_in, n_out);
+            if (ncols == 3 || ncols == 4) {
+                const auto* w = static_cast<const Q80Tile32*>(weights);
+                if (ncols == 3)
+                    nemo_multi_q8_soa_kernel<3><<<grid.x, 128, 0, s>>>(w, xq, y, n_in / 32, n_out);
+                else
+                    nemo_multi_q8_soa_kernel<4><<<grid.x, 128, 0, s>>>(w, xq, y, n_in / 32, n_out);
+            } else {
+                nemo_iq_mmvq_soa_kernel<GgmlType::Q8_0><<<grid, 128, 0, s>>>(weights, xq, y, n_in, n_out);
+            }
             break;
         default:
             refuse("nemo_iq_mmvq_soa: unsupported type %d", type);
@@ -4677,6 +5569,12 @@ void nemo_pair_dense(int type, const void* w, const void* packed, float* y, int 
     const auto* W = static_cast<const uint8_t*>(w);
     const auto* Q = static_cast<const int*>(packed);
     const auto s = (cudaStream_t) stream;
+    if (soa && type == GgmlType::Q8_0 && outputs % 16 == 0) {
+        nemo_pair_dense_q8_16_kernel<<<outputs / 16, 512, 0, s>>>(
+            static_cast<const Q80Tile32*>(w), Q, y, width, outputs);
+        check("nemo_pair_dense/q8_16");
+        return;
+    }
     if (soa && (type == GgmlType::IQ3_XXS || type == GgmlType::IQ2_S || type == GgmlType::IQ3_S || type == GgmlType::Q8_0)) {
         const bool use_split2 = (outputs >= 4096 && (outputs % 16) == 0 && type != GgmlType::Q8_0);
         if (use_split2) {
@@ -4738,6 +5636,139 @@ void nemo_grouped_iq3_xxs_dedup(size_t up_row, size_t down_row, int n_lat, int n
     check("nemo_grouped_iq3_xxs_dedup/up");
     nemo_grouped_down_iq3_xxs_dedup_kernel<<<g_dn, 256, 0, s>>>(batch, down_row, n_lat, n_ff, hq, out);
     check("nemo_grouped_iq3_xxs_dedup/down");
+}
+
+void nemo_prompt_mxfp4(const NemoExpertBatch& batch, int cols, bool up, const void* xq, float* y, void* stream,
+                       bool soa) {
+    if (batch.count <= 0) return;
+    if (!soa) refuse("nemo_prompt_mxfp4: requires SOA-repacked experts");
+    const auto st = static_cast<cudaStream_t>(stream);
+    const auto* x = static_cast<const block_q8_1*>(xq);
+    const dim3 grid(up ? (4096 / 32) : (768 / 32), unsigned(batch.count / cols));
+    auto launch = [&]<int NC>() {
+        if (up) nemo_prompt_mxfp4_soa_kernel<NC, true><<<grid, 256, 0, st>>>(batch, x, y);
+        else nemo_prompt_mxfp4_soa_kernel<NC, false><<<grid, 256, 0, st>>>(batch, x, y);
+    };
+    switch (cols) {
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 8: launch.template operator()<8>(); break;
+        default: refuse("nemo_prompt_mxfp4: invalid column count %d", cols);
+    }
+    check("nemo_prompt_mxfp4/soa");
+}
+
+void nemo_grouped_mxfp4_dedup(size_t /*up_row*/, size_t /*down_row*/, int n_lat, int n_ff, const NemoDedupBatch& batch,
+                              const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa) {
+    if (batch.count <= 0) return;
+    if (!soa) refuse("nemo_grouped_mxfp4_dedup: requires SOA-repacked experts");
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
+    auto* hq = static_cast<block_q8_1*>(h_q8_1);
+    const dim3 g_up(unsigned(n_ff / 32), unsigned(batch.count));
+    const dim3 g_dn(unsigned(n_lat / 32), unsigned(batch.count));
+    nemo_grouped_up_mxfp4_dedup_soa_kernel<<<g_up, 256, 0, s>>>(batch, n_lat, n_ff, xq, hq);
+    check("nemo_grouped_mxfp4_dedup/up_soa");
+    nemo_grouped_down_mxfp4_dedup_soa_kernel<<<g_dn, 256, 0, s>>>(batch, n_lat, n_ff, hq, out);
+    check("nemo_grouped_mxfp4_dedup/down_soa");
+}
+
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+bool nemo_mxfp4_fp4_code_loads_sm120a() noexcept;
+cudaError_t nemo_launch_grouped_mxfp4_fp4(int n_lat, int n_ff, const NemoExpertBatch& batch,
+                                          const void* x_q8_1, void* h_q8_1, float* out, void* stream);
+cudaError_t nemo_launch_grouped_mxfp4_dedup_fp4(int n_lat, int n_ff, const NemoDedupBatch& batch,
+                                                const void* x_q8_1, void* h_q8_1, float* out, void* stream);
+bool nemo_mxf4_fp4x2_code_loads_sm120a() noexcept;
+cudaError_t nemo_launch_q8_1_soa_to_fp4x2(const void* q8_packed, int n_tok, int nb,
+                                          void* fp4_packed, void* stream);
+cudaError_t nemo_launch_tc_moe_up_mxfp4_fp4x2(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
+                                              const void* lat_fp4, int n_tok, void* hid_fp4, int total_rows,
+                                              void* stream);
+cudaError_t nemo_launch_tc_moe_down_mxfp4_fp4x2(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
+                                                const void* hid_fp4, int total_rows, float* dst, void* stream);
+#endif
+
+bool nemo_mxfp4_fp4_available() noexcept {
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    return nemo_mxfp4_fp4_code_loads_sm120a();
+#else
+    return false;
+#endif
+}
+
+bool nemo_mxf4_fp4x2_available() noexcept {
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    return nemo_mxf4_fp4x2_code_loads_sm120a();
+#else
+    return false;
+#endif
+}
+
+void nemo_q8_1_soa_to_fp4x2(const void* q8_packed, int n_tok, int nb, void* fp4_packed, void* stream) {
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    if (nemo_mxf4_fp4x2_code_loads_sm120a()) {
+        const cudaError_t e = nemo_launch_q8_1_soa_to_fp4x2(q8_packed, n_tok, nb, fp4_packed, stream);
+        if (e != cudaSuccess) cuda_failed("nemo_q8_1_soa_to_fp4x2: %s", cudaGetErrorString(e));
+        return;
+    }
+#endif
+    refuse("nemo_q8_1_soa_to_fp4x2: requires sm_120a");
+}
+
+void nemo_tc_moe_up_mxfp4_fp4x2(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
+                                const void* lat_fp4, int n_tok, void* hid_fp4, int total_rows,
+                                void* stream) {
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    if (nemo_mxf4_fp4x2_code_loads_sm120a()) {
+        const cudaError_t e = nemo_launch_tc_moe_up_mxfp4_fp4x2(tiles, ntiles, tok_ids, lat_fp4, n_tok, hid_fp4, total_rows, stream);
+        if (e != cudaSuccess) cuda_failed("nemo_tc_moe_up_mxfp4_fp4x2: %s", cudaGetErrorString(e));
+        return;
+    }
+#endif
+    refuse("nemo_tc_moe_up_mxfp4_fp4x2: requires sm_120a");
+}
+
+void nemo_tc_moe_down_mxfp4_fp4x2(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
+                                  const void* hid_fp4, int total_rows, float* dst, void* stream) {
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    if (nemo_mxf4_fp4x2_code_loads_sm120a()) {
+        const cudaError_t e = nemo_launch_tc_moe_down_mxfp4_fp4x2(tiles, ntiles, dst_ids, hid_fp4, total_rows, dst, stream);
+        if (e != cudaSuccess) cuda_failed("nemo_tc_moe_down_mxfp4_fp4x2: %s", cudaGetErrorString(e));
+        return;
+    }
+#endif
+    refuse("nemo_tc_moe_down_mxfp4_fp4x2: requires sm_120a");
+}
+
+void nemo_grouped_mxfp4_fp4(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoExpertBatch& batch,
+                            const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa) {
+    if (batch.count <= 0) return;
+    if (!soa) refuse("nemo_grouped_mxfp4_fp4: requires SOA-repacked experts");
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    if (nemo_mxfp4_fp4_code_loads_sm120a()) {
+        const cudaError_t e = nemo_launch_grouped_mxfp4_fp4(n_lat, n_ff, batch, x_q8_1, h_q8_1, out, stream);
+        if (e != cudaSuccess) cuda_failed("nemo_grouped_mxfp4_fp4: %s", cudaGetErrorString(e));
+        return;
+    }
+#endif
+    nemo_grouped_moe(GgmlType::MXFP4, GgmlType::MXFP4, up_row, down_row, n_lat, n_ff, batch, x_q8_1, h_q8_1, out,
+                     stream, true);
+}
+
+void nemo_grouped_mxfp4_dedup_fp4(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoDedupBatch& batch,
+                                  const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa) {
+    if (batch.count <= 0) return;
+    if (!soa) refuse("nemo_grouped_mxfp4_dedup_fp4: requires SOA-repacked experts");
+#ifdef LAMINA_HAVE_NEMO_MXFP4_FP4
+    if (nemo_mxfp4_fp4_code_loads_sm120a()) {
+        const cudaError_t e = nemo_launch_grouped_mxfp4_dedup_fp4(n_lat, n_ff, batch, x_q8_1, h_q8_1, out, stream);
+        if (e != cudaSuccess) cuda_failed("nemo_grouped_mxfp4_dedup_fp4: %s", cudaGetErrorString(e));
+        return;
+    }
+#endif
+    nemo_grouped_mxfp4_dedup(up_row, down_row, n_lat, n_ff, batch, x_q8_1, h_q8_1, out, stream, true);
 }
 
 }   // namespace lamina::kernels

@@ -172,6 +172,31 @@ void unit_tests() {
         }
         check(same, "proposals after assign and growth are a fresh drafter's");
     }
+    {   // propose_for: read-only lookup against a multi-file corpus with -1 boundaries and EOS stop
+        SuffixDrafter corpus(4, 32, 256);
+        const std::vector<int32_t> docs = {
+            10, 11, 12, 13, 14, 15, 16, 17,   // file 1
+            -1,                               // boundary
+            20, 21, 10, 11, 12, 13, 99, 2, 77 // file 2 (newer; stop_tok=2 truncates before 2)
+        };
+        corpus.append(docs.data(), docs.size());
+        const size_t before = corpus.size();
+        int32_t out[8];
+        const int32_t q1[] = {50, 10, 11, 12, 13};
+        const int n1 = corpus.propose_for(q1, 5, 5, out, 2);
+        check(n1 == 1 && out[0] == 99, "propose_for stops before stop_tok");
+        const int32_t q2[] = {10, 11, 12, 13, 14};
+        const int n2 = corpus.propose_for(q2, 5, 5, out, 2);
+        check(n2 == 3 && out[0] == 15 && out[1] == 16 && out[2] == 17,
+              "propose_for picks longest match and stops before -1 boundary");
+        const int32_t q3[] = {16, 17, 20, 21};
+        check(corpus.propose_for(q3, 4, 4, out, 2) == 0, "propose_for never matches across -1 boundary");
+        const int32_t q4[] = {10, 11, 12};
+        check(corpus.propose_for(q4, 3, 4, out, 2) == 0, "propose_for respects min_match");
+        const int32_t q5[] = {10, 11, -1, 12, 13};
+        check(corpus.propose_for(q5, 5, 4, out, 2) == 0, "propose_for rejects query ending across -1");
+        check(corpus.size() == before, "propose_for does not mutate corpus");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }   // namespace

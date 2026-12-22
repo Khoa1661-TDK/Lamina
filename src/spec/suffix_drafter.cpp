@@ -34,9 +34,26 @@ void SuffixDrafter::reset() {
     last_match_ = 0;
 }
 
+uint64_t SuffixDrafter::hash_trigram(int32_t a, int32_t b, int32_t c) {
+    const uint64_t ua = (uint32_t) a, ub = (uint32_t) b, uc = (uint32_t) c;
+    return mix(ua * core::kGolden64 ^ mix(ub + 0x632BE59BD9B4E019ull) ^ (uc << 1)) | 1ull;   // never 0
+}
+
 uint64_t SuffixDrafter::key_at(size_t end) const {
-    const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
-    return mix(a * core::kGolden64 ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
+    return hash_trigram(hist_[end - 2], hist_[end - 1], hist_[end]);
+}
+
+size_t SuffixDrafter::memory_bytes() const {
+    return hist_.capacity() * sizeof(int32_t) + prev_.capacity() * sizeof(int32_t) + table_.capacity() * sizeof(Slot);
+}
+
+const SuffixDrafter::Slot* SuffixDrafter::find_slot_const(uint64_t key) const {
+    if (table_.empty()) return nullptr;
+    for (size_t i = key & mask_;; i = (i + 1) & mask_) {
+        const Slot& s = table_[i];
+        if (s.key == key) return &s;
+        if (s.key == 0) return nullptr;
+    }
 }
 
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
@@ -54,7 +71,7 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
 
 void SuffixDrafter::link(size_t end) {
     int32_t before = -1;
-    if (end >= 2) {
+    if (end >= 2 && hist_[end - 2] >= 0 && hist_[end - 1] >= 0 && hist_[end] >= 0) {
         Slot* s = find_slot(key_at(end), true);
         before = s->last;
         s->last = (int32_t) end;
@@ -102,7 +119,8 @@ void SuffixDrafter::sync(const int32_t* seq, size_t n, size_t& ok) {
 void SuffixDrafter::truncate(size_t keep) {
     if (keep >= hist_.size()) return;
     for (size_t e = hist_.size(); e-- > std::max<size_t>(keep, 2);)   // newest first: each trigram's last goes back
-        if (Slot* s = find_slot(key_at(e), false)) s->last = prev_[e];
+        if (hist_[e - 2] >= 0 && hist_[e - 1] >= 0 && hist_[e] >= 0)
+            if (Slot* s = find_slot(key_at(e), false)) s->last = prev_[e];
     hist_.resize(keep);
     prev_.resize(keep);
     last_match_ = 0;
@@ -130,6 +148,42 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+    return k;
+}
+
+int SuffixDrafter::propose_for(const int32_t* query, size_t query_len, int max_k, int32_t* out,
+                               int32_t stop_tok) const {
+    if (!query || query_len < (size_t) min_match_ || query_len < 3 || max_k <= 0 || hist_.empty()) return 0;
+    const size_t qcur = query_len - 1;
+    if (query[qcur - 2] < 0 || query[qcur - 1] < 0 || query[qcur] < 0) return 0;
+    const Slot* s = find_slot_const(hash_trigram(query[qcur - 2], query[qcur - 1], query[qcur]));
+    if (!s || s->last < 0) return 0;
+    const int limit = (int) std::min<size_t>((size_t) max_match_, query_len);
+    size_t best_end = 0;
+    int best_len = 0;
+    int32_t p = s->last;
+    for (int w = 0; w < WAYS && p >= 0; ++w, p = prev_[(size_t) p]) {
+        int len = 0;
+        while (len < limit && len <= p) {
+            const int32_t ht = hist_[(size_t) (p - len)];
+            const int32_t qt = query[qcur - (size_t) len];
+            if (ht < 0 || qt < 0 || ht != qt) break;
+            ++len;
+        }
+        if (len > best_len) {
+            best_len = len;
+            best_end = (size_t) p;
+        }
+        if (best_len == limit) break;
+    }
+    if (best_len < min_match_) return 0;
+    int k = 0;
+    const size_t hn = hist_.size();
+    for (size_t q = best_end + 1; q < hn && k < max_k; ++q) {
+        const int32_t t = hist_[q];
+        if (t < 0 || (stop_tok >= 0 && t == stop_tok)) break;
+        out[k++] = t;
+    }
     return k;
 }
 

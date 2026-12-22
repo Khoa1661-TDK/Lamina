@@ -17,8 +17,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -235,7 +237,8 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             return false;
         }
 
-        // Load optional MTP block (blk.40) onto GPU 0
+        const size_t trunk_bytes = dense_bytes;
+        // Only the dense matrices of the optional draft block go to the main GPU.
         if (want_mtp && nextn == 1 && ld.has("blk.40.nextn.eh_proj.weight")) {
             const std::string p = "blk.40.";
             m.mtp.present = true;
@@ -281,24 +284,14 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             m.mtp.down_bytes = size_t(kExpertLatent) * ggml_row_size((ggml_type) m.mtp.down_type, kExpertHidden);
             const size_t down_off = (m.mtp.up_bytes + 255) & ~size_t(255);
             m.mtp.expert_bytes = (down_off + m.mtp.down_bytes + 255) & ~size_t(255);
-
-            // Store MTP experts interleaved [up | down] in CPU RAM so 1.67 GiB of main-GPU VRAM stays free for hot main experts
-            m.mtp_experts_host.resize(size_t(kExperts) * m.mtp.expert_bytes);
-            m.mtp.experts_dev = nullptr;
-            m.mtp.experts_host = m.mtp_experts_host.data();
-            const uint8_t* hu = ld.host(p + "ffn_up_exps.weight");
-            const uint8_t* hd = ld.host(p + "ffn_down_exps.weight");
-            for (int e = 0; e < kExperts; ++e) {
-                std::memcpy(m.mtp_experts_host.data() + size_t(e) * m.mtp.expert_bytes,
-                            hu + size_t(e) * m.mtp.up_bytes, m.mtp.up_bytes);
-                std::memcpy(m.mtp_experts_host.data() + size_t(e) * m.mtp.expert_bytes + down_off,
-                            hd + size_t(e) * m.mtp.down_bytes, m.mtp.down_bytes);
-            }
         }
 
-        // Upload all dense + MTP weights to GPU 0 in parallel
-        std::fprintf(stderr, "lamina nemochonk: uploading %.2f GiB dense%s weights to GPU %d...\n",
-                     double(dense_bytes) / (1024.0 * 1024.0 * 1024.0), m.mtp.present ? "+MTP" : "", gpu0);
+        std::fprintf(stderr, "lamina nemochonk: uploading %.2f GiB trunk matrices to GPU %d",
+                     double(trunk_bytes) / (1ULL << 30), gpu0);
+        if (m.mtp.present)
+            std::fprintf(stderr, " + %.1f MiB MTP matrices (%zu MiB MTP experts in host RAM)",
+                         double(dense_bytes - trunk_bytes) / (1ULL << 20), (size_t(kExperts) * m.mtp.expert_bytes) >> 20);
+        std::fprintf(stderr, "...\n");
         if (!lamina::core::upload_parallel(jobs, "nemochonk dense", err)) return false;
         m.dense_bytes = dense_bytes;
 
@@ -412,7 +405,9 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             ck(cudaSetDevice(gpu1), "set gpu1");
             size_t free1 = 0, tot1 = 0;
             ck(cudaMemGetInfo(&free1, &tot1), "meminfo gpu1");
-            const size_t peer_reserve = 720ULL << 20;   // headroom + PeerBuffers + PeerColdStage + MtpPeerCache(96+)
+            // The display GPU needs room for desktop fluctuations after the
+            // 64-slot MXFP4 stage and 32-slot MTP cache have both filled.
+            const size_t peer_reserve = (m.moe[0].up_type == GgmlType::MXFP4 ? 928ULL : 720ULL) << 20;
             avail1 = free1 > peer_reserve ? (free1 - peer_reserve) : 0;
             ck(cudaSetDevice(gpu0), "restore gpu0");
         }
@@ -436,6 +431,22 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             for (int l = 0; l < kMoeLayers; ++l)
                 if (!seen[l * kExperts + e]) full_order.emplace_back(l, e);
 
+        // Optional cap on peer (GPU 1) experts for deterministic benchmark placement.
+        size_t peer_expert_cap = size_t(kMoeLayers * kExperts);
+        if (const char* s = std::getenv("LAMINA_NEMO_PEER_EXPERT_CAP")) {
+            if (*s != '\0') {
+                size_t v = 0;
+                const char* end = s + std::strlen(s);
+                const auto [ptr, ec] = std::from_chars(s, end, v);
+                if (ec == std::errc{} && ptr == end && v >= 1 && v <= size_t(kMoeLayers * kExperts)) {
+                    peer_expert_cap = v;
+                } else {
+                    std::fprintf(stderr, "lamina nemochonk: ignoring invalid LAMINA_NEMO_PEER_EXPERT_CAP=%s (expected 1..%d)\n",
+                                 s, kMoeLayers * kExperts);
+                }
+            }
+        }
+
         // Assign hottest experts to GPU 0, next hottest to GPU 1, rest to CPU RAM
         size_t used0 = 0, used1 = 0, used_cpu = 0;
         std::vector<std::pair<int, int>> list0, list1, list_cpu;
@@ -445,7 +456,7 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 m.moe[l].home[e] = Tier::Gpu0;
                 used0 += sz;
                 list0.emplace_back(l, e);
-            } else if (used1 + sz <= avail1) {
+            } else if (list1.size() < peer_expert_cap && used1 + sz <= avail1) {
                 m.moe[l].home[e] = Tier::Gpu1;
                 used1 += sz;
                 list1.emplace_back(l, e);
@@ -470,12 +481,22 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 auto& other = list1[--tail];
                 const auto& a = m.moe[hot.first];
                 const auto& b = m.moe[other.first];
-                if (a.blob_bytes != b.blob_bytes || a.up_type != GgmlType::IQ3_XXS ||
+                if (a.blob_bytes != b.blob_bytes ||
+                    (a.up_type != GgmlType::IQ3_XXS && a.up_type != GgmlType::MXFP4) ||
                     a.down_type != a.up_type || b.up_type != a.up_type || b.down_type != a.up_type) continue;
                 m.moe[hot.first].home[hot.second] = Tier::Gpu1;
                 m.moe[other.first].home[other.second] = Tier::Gpu0;
                 std::swap(hot, other);
             }
+        }
+        const bool stream_layers = m.moe[0].up_type == GgmlType::MXFP4;
+        if (stream_layers) {
+            // The dense matrices have their own storage now. Release
+            // their file pages before pinning the main expert pool.
+            for (size_t i = 0; i < gm.size(); ++i)
+                for (const auto& t : gm.shard(i).tensors())
+                    if (t.name.find("_exps.") == std::string::npos)
+                        gm.shard(i).discard_pages(t);
         }
         m.n_gpu0_experts = int(list0.size());
         m.n_gpu1_experts = int(list1.size());
@@ -502,11 +523,17 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
         if (used_cpu > 0) {
 #if defined(__x86_64__) || defined(_M_X64)
             uint64_t total = 0, available = 0;
-            if (m.moe[0].up_type == GgmlType::IQ3_XXS && m.moe[0].down_type == GgmlType::IQ3_XXS &&
+            const bool is_iq3 = (m.moe[0].up_type == GgmlType::IQ3_XXS && m.moe[0].down_type == GgmlType::IQ3_XXS);
+            const bool is_mxfp4 = (m.moe[0].up_type == GgmlType::MXFP4 && m.moe[0].down_type == GgmlType::MXFP4);
+            const bool ram_ok =
+                lamina::platform::total_ram(total) && lamina::platform::available_ram(available) &&
+                (is_iq3
+                     ? (used_cpu <= total / 4 && used_cpu <= available / 2)
+                     : (is_mxfp4 && used_cpu <= total / 2 && available > (10ULL << 30) &&
+                        used_cpu <= available - (10ULL << 30)));
+            if ((is_iq3 || is_mxfp4) &&
                 lamina::kernels::cpu::cpu_avx2_ok() && !lamina::kernels::cpu::cpu_avx512_ok() &&
-                lamina::platform::total_ram(total) && used_cpu <= total / 4 &&
-                lamina::platform::available_ram(available) && used_cpu <= available / 2 &&
-                m.pinned_experts.alloc(used_cpu, cudaHostAllocDefault)) {
+                ram_ok && m.pinned_experts.alloc(used_cpu, cudaHostAllocDefault)) {
                 host_pool = m.pinned_experts.as<uint8_t>();
                 std::fprintf(stderr, "lamina nemochonk: direct host transfers for %.2f GiB of cold experts\n",
                              double(used_cpu) / (1024.0 * 1024.0 * 1024.0));
@@ -518,94 +545,110 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             }
         }
 
-        // Assign pointers and queue uploads
+        auto discard_experts = [&](int block) {
+            const std::string p = "blk." + std::to_string(block) + ".";
+            for (const char* suffix : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                size_t shard = 0;
+                if (const auto* t = gm.find(p + suffix, &shard)) gm.shard(shard).discard_pages(*t);
+            }
+        };
+        // Interleave draft experts on the host. Pin them only within the same
+        // memory budget as the trunk. The peer can then fill its cache directly.
+        if (m.mtp.present) {
+            const size_t bytes = size_t(kExperts) * m.mtp.expert_bytes;
+            const size_t down_off = (m.mtp.up_bytes + 255) & ~size_t(255);
+            uint64_t total = 0, available = 0;
+            if (stream_layers && m.pinned_experts.get() && gpu1 >= 0 &&
+                lamina::platform::total_ram(total) && lamina::platform::available_ram(available) &&
+                used_cpu + bytes <= total / 2 && available >= bytes + (10ULL << 30))
+                m.pinned_mtp.alloc(bytes, cudaHostAllocPortable);
+            if (!m.pinned_mtp.get()) m.mtp_experts_host.resize(bytes);
+            auto* dst = m.pinned_mtp.get() ? m.pinned_mtp.as<uint8_t>() : m.mtp_experts_host.data();
+            m.mtp.experts_host = dst;
+            const auto* up = ld.host("blk.40.ffn_up_exps.weight");
+            const auto* dn = ld.host("blk.40.ffn_down_exps.weight");
+            for (int e = 0; e < kExperts; ++e, dst += m.mtp.expert_bytes) {
+                std::memcpy(dst, up + size_t(e) * m.mtp.up_bytes, m.mtp.up_bytes);
+                std::memcpy(dst + down_off, dn + size_t(e) * m.mtp.down_bytes, m.mtp.down_bytes);
+            }
+            if (stream_layers) discard_experts(40);
+        }
+
+        // Keep the pools contiguous for in-place repacking. For MXFP4, finish
+        // both uploads and the host copy one layer at a time so we read each
+        // shard once even when the file cache cannot hold the full model.
+        const int batches = stream_layers ? kMoeLayers : 1;
+        std::vector<std::vector<lamina::core::Upload>> main_jobs(batches), peer_jobs(batches), cpu_jobs(batches);
         std::vector<const uint8_t*> host_up(kMoeLayers), host_dn(kMoeLayers);
-        for (int ml = 0; ml < kMoeLayers; ++ml) {
-            const std::string p = "blk." + std::to_string(moe_blk_id[ml]) + ".";
-            host_up[ml] = ld.host(p + "ffn_up_exps.weight");
-            host_dn[ml] = ld.host(p + "ffn_down_exps.weight");
+        for (int l = 0; l < kMoeLayers; ++l) {
+            const std::string p = "blk." + std::to_string(moe_blk_id[l]) + ".";
+            host_up[l] = ld.host(p + "ffn_up_exps.weight");
+            host_dn[l] = ld.host(p + "ffn_down_exps.weight");
         }
-
-        // GPU 0 uploads
-        if (!list0.empty()) {
-            std::vector<lamina::core::Upload> u0;
-            u0.reserve(list0.size() * 2);
+        auto queue = [&](auto& list, uint8_t* base, auto& uploads) {
+            if (stream_layers) std::sort(list.begin(), list.end());
             size_t off = 0;
-            for (auto [l, e] : list0) {
-                const ExpertLayer& el = m.moe[l];
-                uint8_t* dst = m.gpu0_experts + off;
-                m.moe[l].ptr[e] = dst;
-                u0.push_back({dst, host_up[l] + size_t(e) * el.up_bytes, el.up_bytes});
-                u0.push_back({dst + el.down_off, host_dn[l] + size_t(e) * el.down_bytes, el.down_bytes});
+            for (auto [l, e] : list) {
+                auto& el = m.moe[l];
+                auto& batch = uploads[stream_layers ? l : 0];
+                auto* dst = base + off;
+                el.ptr[e] = dst;
+                batch.push_back({dst, host_up[l] + size_t(e) * el.up_bytes, el.up_bytes});
+                batch.push_back({dst + el.down_off, host_dn[l] + size_t(e) * el.down_bytes, el.down_bytes});
                 off += el.blob_bytes;
             }
-            if (!lamina::core::upload_parallel(u0, "nemochonk gpu0 experts", err)) return false;
-        }
-
-        // GPU 1 uploads
-        if (!list1.empty() && gpu1 >= 0) {
-            ck(cudaSetDevice(gpu1), "set gpu1 upload");
-            std::vector<lamina::core::Upload> u1;
-            u1.reserve(list1.size() * 2);
-            size_t off = 0;
-            for (auto [l, e] : list1) {
-                const ExpertLayer& el = m.moe[l];
-                uint8_t* dst = m.gpu1_experts + off;
-                m.moe[l].ptr[e] = dst;
-                u1.push_back({dst, host_up[l] + size_t(e) * el.up_bytes, el.up_bytes});
-                u1.push_back({dst + el.down_off, host_dn[l] + size_t(e) * el.down_bytes, el.down_bytes});
-                off += el.blob_bytes;
+        };
+        queue(list0, m.gpu0_experts, main_jobs);
+        queue(list1, m.gpu1_experts, peer_jobs);
+        queue(list_cpu, host_pool, cpu_jobs);
+        CpuPool copy_pool(used_cpu ? 8 : 1);
+        for (int i = 0; i < batches; ++i) {
+            if (!lamina::core::upload_parallel(main_jobs[i], "nemochonk gpu0 experts", err)) return false;
+            if (!peer_jobs[i].empty()) {
+                ck(cudaSetDevice(gpu1), "set gpu1 upload");
+                const bool ok = lamina::core::upload_parallel(peer_jobs[i], "nemochonk gpu1 experts", err);
+                ck(cudaSetDevice(gpu0), "restore gpu0 upload");
+                if (!ok) return false;
             }
-            bool ok1 = lamina::core::upload_parallel(u1, "nemochonk gpu1 experts", err);
-            ck(cudaSetDevice(gpu0), "restore gpu0 upload");
-            if (!ok1) return false;
+            copy_pool.parallel_for(int(cpu_jobs[i].size()), [&](int idx, int) {
+                const auto& job = cpu_jobs[i][idx];
+                std::memcpy(job.dev, job.src, job.bytes);
+            });
+            if (stream_layers) discard_experts(moe_blk_id[i]);
         }
 
-        // In-place zero-extra-VRAM SOA repack of all GPU-resident IQ3_XXS experts on GPU 0 and GPU 1.
-        bool all_iq3_uniform = true;
+        // In-place zero-extra-VRAM SOA repack of all GPU-resident IQ3_XXS or MXFP4 experts on GPU 0 and GPU 1.
+        const int ref_type = m.moe[0].up_type;
         const size_t ref_down_off = m.moe[0].down_off;
         const size_t ref_blob_bytes = m.moe[0].blob_bytes;
-        for (int ml = 0; ml < kMoeLayers; ++ml) {
-            if (m.moe[ml].up_type != GgmlType::IQ3_XXS || m.moe[ml].down_type != GgmlType::IQ3_XXS ||
+        bool all_soa_uniform = (ref_type == GgmlType::IQ3_XXS || ref_type == GgmlType::MXFP4);
+        for (int ml = 0; ml < kMoeLayers && all_soa_uniform; ++ml) {
+            if (m.moe[ml].up_type != ref_type || m.moe[ml].down_type != ref_type ||
                 m.moe[ml].down_off != ref_down_off || m.moe[ml].blob_bytes != ref_blob_bytes) {
-                all_iq3_uniform = false;
-                break;
+                all_soa_uniform = false;
             }
         }
-        if (all_iq3_uniform) {
+        if (all_soa_uniform) {
+            auto repack = [&](uint8_t* base, int count, void* st) {
+                if (ref_type == GgmlType::MXFP4)
+                    lamina::kernels::nemo_repack_mxfp4_experts_inplace(base, count, ref_down_off, ref_blob_bytes, st);
+                else
+                    lamina::kernels::nemo_repack_iq3_experts_inplace(base, count, ref_down_off, ref_blob_bytes, st);
+            };
             if (m.n_gpu0_experts > 0) {
-                lamina::kernels::nemo_repack_iq3_experts_inplace(
-                    m.gpu0_experts, m.n_gpu0_experts, ref_down_off, ref_blob_bytes, nullptr);
+                repack(m.gpu0_experts, m.n_gpu0_experts, nullptr);
                 ck(cudaDeviceSynchronize(), "sync gpu0 expert soa");
             }
             if (m.n_gpu1_experts > 0 && gpu1 >= 0) {
                 ck(cudaSetDevice(gpu1), "set gpu1 expert soa");
-                lamina::kernels::nemo_repack_iq3_experts_inplace(
-                    m.gpu1_experts, m.n_gpu1_experts, ref_down_off, ref_blob_bytes, nullptr);
+                repack(m.gpu1_experts, m.n_gpu1_experts, nullptr);
                 ck(cudaDeviceSynchronize(), "sync gpu1 expert soa");
                 ck(cudaSetDevice(gpu0), "restore gpu0 expert soa");
             }
             m.gpu_experts_soa = true;
-        }
-
-        // CPU RAM copies (parallelized across 8 threads)
-        if (!list_cpu.empty()) {
-            std::vector<size_t> offs(list_cpu.size());
-            size_t off = 0;
-            for (size_t i = 0; i < list_cpu.size(); ++i) {
-                offs[i] = off;
-                auto [l, e] = list_cpu[i];
-                m.moe[l].ptr[e] = host_pool + off;
-                off += m.moe[l].blob_bytes;
-            }
-            CpuPool copy_pool(8);
-            copy_pool.parallel_for(int(list_cpu.size()), [&](int idx, int) {
-                auto [l, e] = list_cpu[idx];
-                const ExpertLayer& el = m.moe[l];
-                uint8_t* dst = host_pool + offs[idx];
-                std::memcpy(dst, host_up[l] + size_t(e) * el.up_bytes, el.up_bytes);
-                std::memcpy(dst + el.down_off, host_dn[l] + size_t(e) * el.down_bytes, el.down_bytes);
-            });
+            std::fprintf(stderr, "lamina nemochonk: repacked %d GPU experts (%s) in-place to SOA\n",
+                         m.n_gpu0_experts + m.n_gpu1_experts,
+                         ref_type == GgmlType::MXFP4 ? "MXFP4" : "IQ3_XXS");
         }
 
         const double sec = std::chrono::duration<double>(Clock::now() - t0).count();

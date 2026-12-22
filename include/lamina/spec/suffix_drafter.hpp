@@ -42,9 +42,15 @@ public:
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
 
+    /// Read-only lookup against this drafter's indexed corpus (e.g. a pre-seeded repo corpus with -1 file
+    /// boundaries) for an external query sequence. Negative tokens act as hard file boundaries and are never
+    /// matched or proposed; if `stop_tok >= 0`, proposals also stop before `stop_tok`.
+    int propose_for(const int32_t* query, size_t query_len, int max_k, int32_t* out, int32_t stop_tok = -1) const;
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
+    size_t memory_bytes() const;
 
 private:
     struct Slot {
@@ -52,6 +58,8 @@ private:
         int32_t last = -1;   // the trigram's most recent end position (-1: none left after `assign`)
     };
     Slot* find_slot(uint64_t key, bool insert);
+    const Slot* find_slot_const(uint64_t key) const;
+    static uint64_t hash_trigram(int32_t a, int32_t b, int32_t c);
     uint64_t key_at(size_t end) const;
     void link(size_t end);   // index hist_[end], the newest token
     void rebuild();

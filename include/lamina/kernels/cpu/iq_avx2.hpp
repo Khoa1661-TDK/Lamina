@@ -19,6 +19,18 @@ void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void iq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);
 
+/// NemoChonk MXFP4 rows against Q8_0 activations. n is 768 or 4096, nt is 1..4.
+void mxfp4_rows_avx2(const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
+                      float* const* out, int r0, int r1);
+/// Bitwise-exact fast variant of mxfp4_rows_avx2 (parallel mag/sign decode, tiled/prefetched).
+/// n is 768 or 4096, nt is 1..4.
+void mxfp4_rows_avx2_fast(const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1);
+/// Bitwise-exact prefill variant of mxfp4_rows_avx2 (aligned packed Q8_0 activations, spill-free nt=3,4).
+/// n is 768 or 4096, nt is 1..4.
+void mxfp4_rows_avx2_prefill(const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
+                             float* const* out, int r0, int r1);
+
 /// The kernels' variants, a mask.  Every variant computes the same bits; they differ in speed from core to core.
 /// kIq256Gather: IQ3_XXS, IQ3_S and IQ2_S read their grid entries with one gather (LAMINA_IQ256_GATHER).
 /// kIq256Vnni: AVX-VNNI's vpdpwssd / vpdpbusd, every format and iq4nl256_down_rows (cpu_avxvnni_ok).

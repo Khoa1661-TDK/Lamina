@@ -1,0 +1,5 @@
+[Unit]
+Description=Local socket proxy for Claude Code to Lamina NemoChonk (127.0.0.1:8082)
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8082

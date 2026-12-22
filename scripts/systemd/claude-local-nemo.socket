@@ -1,0 +1,9 @@
+[Unit]
+Description=Local proxy socket for Claude Code to Lamina NemoChonk (127.0.0.2:8080 -> 127.0.0.1:8082)
+
+[Socket]
+ListenStream=127.0.0.2:8080
+Accept=no
+
+[Install]
+WantedBy=sockets.target

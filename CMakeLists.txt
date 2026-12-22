@@ -292,6 +292,22 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(lamina_kernels PUBLIC lamina_core lamina_artifact)
   # llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(lamina_kernels PRIVATE third_party/ggml third_party/ggml-tq)
+  # Peer-GPU (RTX 5060 Ti, sm_120a) native FP4 Tensor Core MXFP4 decode/dedup kernels for NemoChonk.
+  # Compiled for 120a-real only so non-Blackwell builds/cards stay untouched and fall back to SOA DP4A.
+  set(_lamina_nemo_fp4_arch "")
+  foreach(_a ${CMAKE_CUDA_ARCHITECTURES})
+    if(_a MATCHES "^120a?(-real|-virtual)?$")
+      set(_lamina_nemo_fp4_arch "120a-real")
+    endif()
+  endforeach()
+  if(_lamina_nemo_fp4_arch)
+    add_library(lamina_nemo_mxfp4_fp4 OBJECT src/kernels/cuda/nemo_mxfp4_fp4.cu)
+    set_target_properties(lamina_nemo_mxfp4_fp4 PROPERTIES CUDA_ARCHITECTURES "${_lamina_nemo_fp4_arch}")
+    target_include_directories(lamina_nemo_mxfp4_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include third_party/ggml)
+    target_compile_definitions(lamina_nemo_mxfp4_fp4 PRIVATE LAMINA_HAVE_NEMO_MXFP4_FP4=1)
+    target_sources(lamina_kernels PRIVATE $<TARGET_OBJECTS:lamina_nemo_mxfp4_fp4>)
+    target_compile_definitions(lamina_kernels PRIVATE LAMINA_HAVE_NEMO_MXFP4_FP4=1)
+  endif()
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_mma.cu src/kernels/cuda/native_bf16.cu
     src/kernels/cuda/native_gr_norm.cu
@@ -848,17 +864,18 @@ target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/
 target_include_directories(lamina_kernels_cpu PRIVATE third_party/ggml third_party/ggml-tq)
 if(LAMINA_CPU_X86)
   target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                                           src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
+                                           src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2.cpp
+                                           src/kernels/cpu/tq_avx2.cpp
                                            src/kernels/cpu/tq_avx512.cpp)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   endif()
   set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_lamina_avxvnni})
 endif()
@@ -1081,6 +1098,9 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(nemo_prompt_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} src/nemochonk)
   target_link_libraries(nemo_prompt_parity PRIVATE lamina_nemochonk lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
   add_test(NAME nemo_prompt_parity COMMAND nemo_prompt_parity)
+  add_executable(test_mxfp4_parity tests/kernels/test_mxfp4_parity.cu)
+  target_link_libraries(test_mxfp4_parity PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME test_mxfp4_parity COMMAND test_mxfp4_parity)
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
   add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
@@ -1133,7 +1153,7 @@ if(LAMINA_ENABLE_CUDA)
               src/nemochonk/nemo_load.cpp src/nemochonk/nemo_engine.cpp src/nemochonk/nemo_serve.cpp)
   target_include_directories(lamina_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                              PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_nemochonk PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io
+  target_link_libraries(lamina_nemochonk PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec
                         lamina_engine CUDA::cudart_static)
   target_compile_options(lamina_nemochonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
   target_link_libraries(lamina_program PUBLIC lamina_nemochonk)

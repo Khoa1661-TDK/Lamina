@@ -191,6 +191,7 @@ void read_wide(const float* streams, Read read, float* x, int n, float eps, cuda
 void read_wide_pair(const float* streams, Read first, Read second, float* x, float* y, int n, float eps,
                     cudaStream_t stream);
 void write_wide(float* streams, Write write, const float* y, const float* extra, int n, cudaStream_t stream);
+void add_wide_routed(float* streams, const float* w, const float* routed, int n, cudaStream_t stream);
 void write_read_wide(float* streams, Write write, const float* y, const float* extra,
                      Read read, float* x, int n, float eps, cudaStream_t stream);
 void write_read_wide_pair(float* streams, Write write, const float* y, const float* extra,
@@ -221,10 +222,16 @@ void f16_gemv_rows(const float* x, const uint16_t* w, float* y, int n_in, int n_
 void gather_rows_f32(const float* src, const int* idx, float* dst, int cols, int count, cudaStream_t stream);
 void scatter_rows_f32(const float* src, const int* idx, float* dst, int cols, int count, cudaStream_t stream);
 void f32_to_f16_rows(const float* src, uint16_t* dst, int n_elems, cudaStream_t stream);
+void add_f16_to_f32_inplace(float* dst, const uint16_t* src, int n_elems, cudaStream_t stream);
 void scatter_rows_f16(const uint16_t* src, const int* idx, float* dst, int cols, int count, cudaStream_t stream);
+void accum_weighted_rows_f32(const float* src, const int* global_slots, const float* routing,
+                             float* mixture, int cols, int count, cudaStream_t stream);
 void embed_f32_rows(const float* table, const int* tokens, float* out, int n, cudaStream_t stream);
 void embed_bf16_rows(const uint16_t* table, const int* tokens, float* out, int n, cudaStream_t stream);
 void embed_f16_rows(const uint16_t* table, const int* tokens, float* out, int n, cudaStream_t stream);
+void q80_grouped_beta_decay_tc(const void* w0, const void* w1, const void* x_packed,
+                               float* y0, float* y1, int n_in, int m0, int m1, int n,
+                               cudaStream_t stream);
 
 // --- Attention wrappers (nemo_attn.cu) ---
 size_t attention_scratch_bytes(int capacity);

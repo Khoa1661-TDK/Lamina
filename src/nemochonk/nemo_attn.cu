@@ -9,6 +9,10 @@
 #include <cub/block/block_scan.cuh>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -272,18 +276,44 @@ __global__ void select_kernel(const int* pos, const uint32_t* keys, int stride, 
 
 // Split the long-context radix pass across SMs when decoding a few rows.
 // The inclusive histogram stores the number of keys at or above each bin.
-constexpr int filter_bins = 2048, filter_span = 2048, filter_tiles = 128;
-struct alignas(8) Filter {
-    unsigned short hist[filter_tiles][filter_bins];
-    int offsets[filter_tiles + 1];
+// Stable compaction preserves tied scores and ascending index order so
+// choose() produces identical top-2048 IDs and tie-breaking as select_kernel.
+// Scratch ownership: filter_tiles (128, <=262144) and 1-row filter_tiles_512
+// (256, 262145..524288) reuse scratch[0, query_tile * pieces_bytes) after
+// index_query_kernel output is consumed; 2..4-row filter_tiles_512 reuses idle
+// workspace->partial (safe iff total n <= 4 so scores never aliases partial).
+constexpr int filter_bins = 2048, filter_span = 2048, filter_tiles = 128, filter_tiles_512 = 256;
+template <int Tiles>
+struct alignas(8) FilterT {
+    unsigned short hist[Tiles][filter_bins];
+    int offsets[Tiles + 1];
     unsigned cut;
 };
+using Filter = FilterT<filter_tiles>;
+using Filter512 = FilterT<filter_tiles_512>;
 constexpr int filter_max_rows = 3;
+constexpr int filter_max_rows_512 = 4;
+constexpr int prefill_filter_cap = 16384;
+constexpr int filter_tiles_32 = 32;
+constexpr int filter_tiles_64 = 64;
+static_assert(prefill_filter_cap % 4 == 0);
+static_assert(prefill_filter_cap >= top);
 static_assert(filter_max_rows * (sizeof(Filter) + filter_span * filter_tiles * (sizeof(int) + sizeof(uint32_t))) <=
               query_tile * pieces_bytes);
+static_assert(1 * (sizeof(Filter512) + filter_span * filter_tiles_512 * (sizeof(int) + sizeof(uint32_t))) <=
+              query_tile * pieces_bytes);
+static_assert(filter_max_rows_512 * (sizeof(Filter512) + filter_span * filter_tiles_512 * (sizeof(int) + sizeof(uint32_t))) <=
+              sizeof(Work::partial));
+static_assert(offsetof(Work, partial) % alignof(Filter512) == 0);
+static_assert(offsetof(Work, mid) % 16 == 0);
+static_assert(alignof(Work) >= alignof(Filter512));
+static_assert(sizeof(FilterT<filter_tiles_32>) % 8 == 0);
+static_assert(sizeof(FilterT<filter_tiles_64>) % 8 == 0);
 static_assert(filter_span == select_threads * 4 && filter_bins == filter_span);
+static_assert(filter_tiles_512 <= select_threads);
 
-__global__ void filter_hist(const int* pos, const uint32_t* keys, int stride, Filter* filters) {
+template <int Tiles>
+__global__ void filter_hist(const int* pos, const uint32_t* keys, int stride, FilterT<Tiles>* filters) {
     __shared__ int bins[filter_bins];
     __shared__ Scan::TempStorage storage;
     const int tid = threadIdx.x, r = blockIdx.y, tile_id = blockIdx.x;
@@ -296,7 +326,7 @@ __global__ void filter_hist(const int* pos, const uint32_t* keys, int stride, Fi
     __syncthreads();
 #pragma unroll
     for (int j = start + tid; j < start + filter_span; j += select_threads)
-        if (j < n) atomicAdd(&bins[(keys[r * stride + j] >> 21) ^ 2047], 1);
+        if (j < n) atomicAdd(&bins[(keys[size_t(r) * stride + j] >> 21) ^ 2047], 1);
     __syncthreads();
     int counts[4];
 #pragma unroll
@@ -308,10 +338,11 @@ __global__ void filter_hist(const int* pos, const uint32_t* keys, int stride, Fi
         filters[r].hist[tile_id][tid * 4 + i] = counts[i];
 }
 
-__global__ void filter_cut(const int* pos, Filter* filters) {
+template <int Tiles>
+__global__ void filter_cut(const int* pos, FilterT<Tiles>* filters) {
     const int r = blockIdx.x, tid = threadIdx.x;
     const int tiles = (pos[r] + filter_span) / filter_span;
-    Filter& f = filters[r];
+    FilterT<Tiles>& f = filters[r];
     __shared__ int bin;
     __shared__ Scan::TempStorage temp;
     int sums[4]{};
@@ -335,13 +366,18 @@ __global__ void filter_cut(const int* pos, Filter* filters) {
     if (!tid) f.cut = unsigned(2047 - bin) << 21;
 }
 
-__global__ void filter_pack(const int* pos, const uint32_t* keys, int stride, const Filter* filters, uint32_t* packed,
-                            int* remap) {
+template <int Tiles, bool Capped = false>
+__global__ void filter_pack(const int* pos, const uint32_t* keys, int stride, const FilterT<Tiles>* filters,
+                            uint32_t* packed, int* remap, int cap = 0) {
     __shared__ Scan::TempStorage storage;
     const int r = blockIdx.y, tid = threadIdx.x, t = blockIdx.x;
     const int start = t * filter_span;
     const int n = pos[r] + 1;
     if (start >= n) return;
+    if constexpr (Capped) {
+        const int tiles = (pos[r] + filter_span) / filter_span;
+        if (n <= top || filters[r].offsets[tiles] > cap) return;
+    }
     const int offset = filters[r].offsets[t];
     if (offset == filters[r].offsets[t + 1]) return;
     const unsigned cut = filters[r].cut;
@@ -350,47 +386,125 @@ __global__ void filter_pack(const int* pos, const uint32_t* keys, int stride, co
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const int j = start + tid * 4 + i;
-        v[i] = j < n ? keys[r * stride + j] : 0;
+        v[i] = j < n ? keys[size_t(r) * stride + j] : 0;
         hits[i] = (j < n && v[i] >= cut);
     }
     Scan(storage).ExclusiveSum(hits, offsets);
+    const size_t dst_stride = Capped ? size_t(cap) : size_t(stride);
 #pragma unroll
     for (int i = 0; i < 4; i++)
         if (hits[i]) {
-            const int dst = r * stride + offset + offsets[i];
+            const size_t dst = size_t(r) * dst_stride + offset + offsets[i];
             packed[dst] = v[i];
             remap[dst] = start + tid * 4 + i;
         }
 }
 
+template <int Tiles, bool Capped = false>
 __global__ void filter_select(const int* pos, const uint32_t* packed, int stride, const int* remap,
-                              const Filter* filters, int* out) {
+                              const FilterT<Tiles>* filters, int* out,
+                              const uint32_t* keys = nullptr, int cap = 0) {
     __shared__ Selection s;
     const int r = blockIdx.x;
     if (pos[r] < top) return;
     const int tiles = (pos[r] + filter_span) / filter_span;
-    choose(threadIdx.x, packed + r * stride, filters[r].offsets[tiles], out + r * top, s, remap + r * stride);
+    const int count = filters[r].offsets[tiles];
+    if constexpr (Capped) {
+        if (count > cap) {
+            choose(threadIdx.x, keys + size_t(r) * stride, pos[r] + 1, out + r * top, s);
+            return;
+        }
+        choose(threadIdx.x, packed + size_t(r) * cap, count, out + r * top, s, remap + size_t(r) * cap);
+    } else {
+        choose(threadIdx.x, packed + size_t(r) * stride, count, out + r * top, s, remap + size_t(r) * stride);
+    }
 }
 
+template <int Tiles>
 void filtered_select(const int* pos, const uint32_t* keys, int stride, int n, int* out, void* scratch,
                      cudaStream_t stream) {
-    // The query rounding buffer has been consumed. Reuse it before the
-    // attention tiles overwrite it. Stable compaction preserves tied scores.
-    auto* filters = static_cast<Filter*>(scratch);
+    auto* filters = static_cast<FilterT<Tiles>*>(scratch);
     auto* packed = reinterpret_cast<uint32_t*>(filters + n);
-    auto* remap = reinterpret_cast<int*>(packed + n * stride);
+    auto* remap = reinterpret_cast<int*>(packed + size_t(n) * stride);
     const dim3 grid((stride + filter_span - 1) / filter_span, n);
-    filter_hist<<<grid, select_threads, 0, stream>>>(pos, keys, stride, filters);
-    filter_cut<<<n, select_threads, 0, stream>>>(pos, filters);
-    filter_pack<<<grid, select_threads, 0, stream>>>(pos, keys, stride, filters, packed, remap);
-    filter_select<<<n, select_threads, 0, stream>>>(pos, packed, stride, remap, filters, out);
+    filter_hist<Tiles><<<grid, select_threads, 0, stream>>>(pos, keys, stride, filters);
+    filter_cut<Tiles><<<n, select_threads, 0, stream>>>(pos, filters);
+    filter_pack<Tiles><<<grid, select_threads, 0, stream>>>(pos, keys, stride, filters, packed, remap);
+    filter_select<Tiles><<<n, select_threads, 0, stream>>>(pos, packed, stride, remap, filters, out);
+}
+
+// Prefill capped compaction: reuses idle scratch[0, scratch_bytes) for FilterT<Tiles>
+// (after index query is consumed) and idle workspace->mid[0, mid_bytes) for capped
+// packed keys + remap. If a row's cutoff bin exceeds `cap`, packing is skipped and
+// filter_select<Tiles, true> falls back to full choose() on the original keys for exact IDs.
+template <int Tiles>
+void filtered_select_prefill_t(const int* pos, const uint32_t* keys, int stride, int count, int* out,
+                               void* filter_pool, size_t filter_pool_bytes,
+                               void* pack_pool, size_t pack_pool_bytes,
+                               int cap, cudaStream_t stream) {
+    if (count < 1) return;
+    const bool valid = filter_pool && pack_pool &&
+                       (reinterpret_cast<uintptr_t>(filter_pool) % alignof(FilterT<Tiles>) == 0) &&
+                       (reinterpret_cast<uintptr_t>(pack_pool) % 16 == 0) &&
+                       (cap >= top) && (cap % 4 == 0);
+    if (!valid) {
+        select_kernel<<<count, select_threads, 0, stream>>>(pos, keys, stride, out);
+        return;
+    }
+    const size_t max_by_filter = filter_pool_bytes / sizeof(FilterT<Tiles>);
+    const size_t per_row_pack = size_t(cap) * (sizeof(uint32_t) + sizeof(int));
+    const size_t max_by_pack = pack_pool_bytes / per_row_pack;
+    const size_t max_group_sz = std::min(max_by_filter, max_by_pack);
+    if (max_group_sz < 1) {
+        select_kernel<<<count, select_threads, 0, stream>>>(pos, keys, stride, out);
+        return;
+    }
+    const int max_group = int(std::min<size_t>(max_group_sz, size_t(count)));
+    const int tiles_x = (stride + filter_span - 1) / filter_span;
+    const int groups = (count + max_group - 1) / max_group;
+    const int step = (count + groups - 1) / groups;
+    auto* filters = static_cast<FilterT<Tiles>*>(filter_pool);
+    auto* packed = static_cast<uint32_t*>(pack_pool);
+    for (int g = 0; g < count; g += step) {
+        const int gn = std::min(step, count - g);
+        auto* remap = reinterpret_cast<int*>(packed + size_t(gn) * cap);
+        const dim3 grid(tiles_x, gn);
+        filter_hist<Tiles><<<grid, select_threads, 0, stream>>>(pos + g, keys + size_t(g) * stride, stride, filters);
+        filter_cut<Tiles><<<gn, select_threads, 0, stream>>>(pos + g, filters);
+        filter_pack<Tiles, true><<<grid, select_threads, 0, stream>>>(
+            pos + g, keys + size_t(g) * stride, stride, filters, packed, remap, cap);
+        filter_select<Tiles, true><<<gn, select_threads, 0, stream>>>(
+            pos + g, packed, stride, remap, filters, out + g * top, keys + size_t(g) * stride, cap);
+    }
+}
+
+void filtered_select_prefill(const int* pos, const uint32_t* keys, int stride, int count, int* out,
+                             void* filter_pool, size_t filter_pool_bytes,
+                             void* pack_pool, size_t pack_pool_bytes,
+                             int cap, cudaStream_t stream) {
+    if (stride <= filter_span * filter_tiles_32) {
+        filtered_select_prefill_t<filter_tiles_32>(pos, keys, stride, count, out, filter_pool, filter_pool_bytes,
+                                                   pack_pool, pack_pool_bytes, cap, stream);
+    } else if (stride <= filter_span * filter_tiles_64) {
+        filtered_select_prefill_t<filter_tiles_64>(pos, keys, stride, count, out, filter_pool, filter_pool_bytes,
+                                                   pack_pool, pack_pool_bytes, cap, stream);
+    } else if (stride <= filter_span * filter_tiles) {
+        filtered_select_prefill_t<filter_tiles>(pos, keys, stride, count, out, filter_pool, filter_pool_bytes,
+                                                pack_pool, pack_pool_bytes, cap, stream);
+    } else if (stride <= filter_span * filter_tiles_512) {
+        filtered_select_prefill_t<filter_tiles_512>(pos, keys, stride, count, out, filter_pool, filter_pool_bytes,
+                                                    pack_pool, pack_pool_bytes, cap, stream);
+    } else {
+        select_kernel<<<count, select_threads, 0, stream>>>(pos, keys, stride, out);
+    }
 }
 // Store index keys transposed for a thread to own one or more complete scores.
 // Bit-reversed leaves reproduce the original warp XOR reduction order.
-template <class T>
+template <int Rows = 16, class T>
 __global__ void shared_index(const int* __restrict__ positions, int bucket, const float* __restrict__ iq,
                              const float* __restrict__ iw, const T* __restrict__ cache, uint32_t* __restrict__ scores) {
-    constexpr int Keys = 32, Rows = 16, PerThread = 4;
+    static_assert(Rows == 16 || Rows == 12);
+    constexpr int Keys = 32, PerThread = 4;
     __shared__ float4 sk[32][Keys + 1];
 
     const int first = blockIdx.y * Rows;
@@ -710,7 +824,9 @@ flash_mqa_fp8_kernel(const int* __restrict__ positions, const float* __restrict_
         __half h[16][34];
     };
     __shared__ ScoreBuf sS;
-    __shared__ float sM[16];
+    // Each warp owns four heads. warp_max broadcasts to all lanes, so
+    // keep the running maxima local and avoid racing lane zero's update.
+    float maxima[4] = {-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F};
     __shared__ float sL[16];
     __shared__ float sAlpha[16];
 
@@ -721,10 +837,7 @@ flash_mqa_fp8_kernel(const int* __restrict__ positions, const float* __restrict_
         const __half2 h2 = __floats2half2_rn(v.x * (1.f / 16.f), v.y * (1.f / 16.f));
         sQ[i >> 7][i & 127] = *reinterpret_cast<const uint32_t*>(&h2);
     }
-    if (tid < 16) {
-        sM[tid] = -CUDART_INF_F;
-        sL[tid] = 0.f;
-    }
+    if (tid < 16) sL[tid] = 0.f;
     __syncthreads();
 
     float o_acc[8][4] = {};
@@ -791,15 +904,15 @@ flash_mqa_fp8_kernel(const int* __restrict__ positions, const float* __restrict_
             const int h = warp * 4 + hi;
             const float val = (lane < cnt) ? sS.f[h][lane] : -CUDART_INF_F;
             const float tmax = warp_max(val);
-            const float m_old = sM[h];
+            const float m_old = maxima[hi];
             const float m_new = fmaxf(m_old, tmax);
             const float alpha = (m_old == -CUDART_INF_F) ? 0.f : __expf(m_old - m_new);
             const float p = (lane < cnt) ? __expf(val - m_new) : 0.f;
             const float l_tile = warp_reduce_sum(p);
             p_reg[hi] = __float2half_rn(p);
+            maxima[hi] = m_new;
             if (lane == 0) {
                 sAlpha[h] = alpha;
-                sM[h] = m_new;
                 sL[h] = sL[h] * alpha + l_tile;
             }
         }
@@ -921,6 +1034,23 @@ void attend(const int* pos, int bucket, const float* q, const float* iq, const f
             step = fit >= 16 ? (fit & ~15) : fit;
         }
     }
+    // Opt-in long-context decode fast path; read env per eligible invocation
+    // (no static cache) and skip getenv entirely for ineligible n/bucket.
+    const bool long_attn_opt = [&]() {
+        if (n > 4 || bucket < 32768 || bucket > filter_span * filter_tiles_512) return false;
+        const char* env = std::getenv("LAMINA_NEMO_LONG_ATTN");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    // Opt-in long-context prefill capped filter path; read env per eligible invocation.
+    const bool prefill_opt = [&]() {
+        if (n <= 16 || workspace == nullptr ||
+            scores != reinterpret_cast<uint32_t*>(workspace->partial) ||
+            bucket <= 32768 || bucket > filter_span * filter_tiles_512) {
+            return false;
+        }
+        const char* env = std::getenv("LAMINA_NEMO_PREFILL");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
     auto* selected = reinterpret_cast<int*>(scores + size_t(step) * bucket);
     for (int r = 0; r < n; r += step) {
         const int count = std::min(n - r, step);
@@ -936,14 +1066,38 @@ void attend(const int* pos, int bucket, const float* q, const float* iq, const f
         }
         if (count % 16 == 0)
             shared_index<<<dim3((bucket + 31) / 32, count / 16), 128, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
+        else if (prefill_opt && step == 12 && count == 12)
+            shared_index<12><<<dim3((bucket + 31) / 32, 1), 96, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
         else if (count % 4 == 0)
             index_kernel<4><<<dim3((bucket + 7) / 8, count / 4), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
+        else if (long_attn_opt && count == 2)
+            index_kernel<2><<<dim3((bucket + 7) / 8, 1), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
+        else if (long_attn_opt && count == 3)
+            index_kernel<3><<<dim3((bucket + 7) / 8, 1), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
         else
             index_kernel<1><<<dim3((bucket + 7) / 8, count), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
-        if (count <= filter_max_rows && bucket >= 32768 && bucket <= filter_span * filter_tiles)
-            filtered_select(pos + r, scores, bucket, count, selected, scratch, stream);
-        else
+        if (count <= filter_max_rows && bucket >= 32768 && bucket <= filter_span * filter_tiles) {
+            filtered_select<filter_tiles>(pos + r, scores, bucket, count, selected, scratch, stream);
+        } else if (prefill_opt && count >= 4) {
+            filtered_select_prefill(pos + r, scores, bucket, count, selected,
+                                    scratch, attention_scratch_bytes(bucket),
+                                    workspace->mid, sizeof(Work::mid),
+                                    prefill_filter_cap, stream);
+        } else if (long_attn_opt && n <= filter_max_rows_512 && count <= filter_max_rows_512 &&
+                   bucket > filter_span * filter_tiles && bucket <= filter_span * filter_tiles_512) {
+            const size_t need = size_t(count) * (sizeof(Filter512) + size_t(bucket) * (sizeof(int) + sizeof(uint32_t)));
+            if (count == 1 && need <= query_tile * pieces_bytes &&
+                (reinterpret_cast<uintptr_t>(scratch) % alignof(Filter512) == 0)) {
+                filtered_select<filter_tiles_512>(pos + r, scores, bucket, count, selected, scratch, stream);
+            } else if (count >= 2 && workspace != nullptr && need <= sizeof(Work::partial) &&
+                       (reinterpret_cast<uintptr_t>(workspace->partial) % alignof(Filter512) == 0)) {
+                filtered_select<filter_tiles_512>(pos + r, scores, bucket, count, selected, workspace->partial, stream);
+            } else {
+                select_kernel<<<count, select_threads, 0, stream>>>(pos + r, scores, bucket, selected);
+            }
+        } else {
             select_kernel<<<count, select_threads, 0, stream>>>(pos + r, scores, bucket, selected);
+        }
         if constexpr (std::is_same_v<T, Fp8Row>) {
             if (count >= 32) {
                 flash_mqa_fp8_kernel<<<count, 128, 0, stream>>>(

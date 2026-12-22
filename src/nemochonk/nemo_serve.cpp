@@ -6,6 +6,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
+#include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
 
@@ -42,6 +43,8 @@ public:
         if (stop == boundary || start / every_ != stop / every_ || (end && stop >= 512))
             checkpoint(stop, nullptr, end);
     }
+
+    size_t every() const { return every_; }
 
     void report() {
         if (!enabled()) return;
@@ -113,10 +116,12 @@ struct Args {
     std::string force;
     std::string dump_full;
     std::string profile;
+    std::string spec_corpus;
     int64_t max_ctx = 262144;
     int n_gen = 128;
     int threads = 0;
     int drafts = 3;
+    int lookup = 0;
     double expert_vram = -1.0;
     lamina::core::CacheOptions cache;
     bool serve = false;
@@ -183,6 +188,14 @@ int parse_args(int argc, char** argv, Args& o) {
             o.profile = v;
         } else if (a == "--no-mtp") {
             o.use_mtp = false;
+        } else if (a == "--spec-lookup") {
+            const char* v = next();
+            if (!v) return 2;
+            o.lookup = std::max(0, std::atoi(v));
+        } else if (a == "--spec-corpus") {
+            const char* v = next();
+            if (!v) return 2;
+            o.spec_corpus = v;
         } else if (a == "--drafts-per-step") {
             const char* v = next();
             if (!v) return 2;
@@ -213,7 +226,7 @@ int parse_args(int argc, char** argv, Args& o) {
                    a == "--arena-pin" || a == "--park-mib" || a == "--prompt-cache-disk" ||
                    a == "--prompt-cache-disk-gib" || a == "--expert-profile-save" ||
                    a == "--expert-profile-save-every" || a == "--spec-min-p" ||
-                   a == "--spec-lookup" || a == "--warm-ms" || a == "--prefill-lend" ||
+                   a == "--warm-ms" || a == "--prefill-lend" ||
                    a == "--adapt-every" || a == "--drafter" || a == "--mtp" || a == "--emb") {
             if (!next()) return 2;
         } else {
@@ -240,6 +253,71 @@ void prefill_prompt(NemoEngine& E, const std::vector<int32_t>& ids, size_t reuse
     if (reuse && reuse < total && E.use_mtp)
         E.mtp_prefill_cache(ids.data() + reuse, E.d_mtp_h(), int(reuse - 1), 1);
     size_t i = reuse;
+    if ((!stopped || !stopped()) && total > reuse + kPromptChunk) {
+        if (cache && cache->enabled()) {
+            // Compute the exact checkpoint stops that match record() (every `every_` tokens, plus boundary & end).
+            const size_t ev = cache->every();
+            std::vector<NemoEngine::LayerCkpt> cks;
+            size_t prev_p = reuse;
+            while (prev_p < total) {
+                const size_t seg_end = prev_p < boundary ? boundary : total;
+                const size_t cur = std::min<size_t>(kPromptChunk, seg_end - prev_p);
+                const size_t stop = prev_p + cur;
+                const bool end = (stop == total);
+                if (stop == boundary || (ev > 0 && prev_p / ev != stop / ev) || (end && stop >= 512)) {
+                    NemoEngine::LayerCkpt c;
+                    c.rel_end = int(stop - reuse);
+                    c.is_end = end;
+                    cks.push_back(c);
+                }
+                prev_p = stop;
+            }
+            // Keep at most the latest 16 intermediate checkpoints (matching SequenceCache's cap) + end.
+            if (cks.size() > 16) {
+                cks.erase(cks.begin(), cks.end() - 16);
+            }
+            const size_t state_bytes = sizeof(Recurrent) + (kWidth + kVocab) * sizeof(float);
+            std::vector<std::unique_ptr<uint8_t[]>> own_bufs;
+            own_bufs.reserve(cks.size());
+            for (auto& c : cks) {
+                void* p = cache->prepare_more();
+                if (p) {
+                    c.host = p;
+                } else {
+                    own_bufs.emplace_back(new uint8_t[state_bytes]());
+                    c.host = own_bufs.back().get();
+                }
+            }
+            if (E.forward_prompt_layered(ids.data() + reuse, int(total - reuse), true, E.use_mtp, 0,
+                                         cks.data(), int(cks.size()))) {
+                size_t prev_set = reuse;
+                for (const auto& c : cks) {
+                    const size_t stop = reuse + size_t(c.rel_end);
+                    cache->set(prev_set, ids.data() + prev_set, stop - prev_set);
+                    prev_set = stop;
+                    const bool is_owned = std::any_of(own_bufs.begin(), own_bufs.end(),
+                                                      [&](const auto& b) { return b.get() == c.host; });
+                    if (is_owned) {
+                        // Fallback if prepare_more returned null: copy into a freshly created checkpoint slot.
+                        void* p = cache->prepare_more();
+                        if (p) {
+                            std::memcpy(p, c.host, state_bytes);
+                            cache->checkpoint(stop, p, c.is_end);
+                        }
+                    } else {
+                        cache->checkpoint(stop, c.host, c.is_end);
+                    }
+                }
+                if (prev_set < total) cache->set(prev_set, ids.data() + prev_set, total - prev_set);
+                if (on_pp) on_pp(total - reuse);
+                return;
+            }
+            // If layered prefill declined, unused prepared buffers are harmlessly released by drop_prepared on next call.
+        } else if (E.forward_prompt_layered(ids.data() + reuse, int(total - reuse), true, E.use_mtp)) {
+            if (on_pp) on_pp(total - reuse);
+            return;
+        }
+    }
     while (i < total) {
         if (stopped && stopped()) return;
         const size_t end = i < boundary ? boundary : total;
@@ -261,8 +339,171 @@ void prefill_prompt(NemoEngine& E, const std::vector<int32_t>& ids, size_t reuse
     }
 }
 
-void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
+class SessionSuffixCache {
+public:
+    SessionSuffixCache(int match, size_t total_cap)
+        : match_(match > 0 ? match : 8), half_cap_(total_cap / 2) {
+        if (match_ > 0 && half_cap_ >= 1024) {
+            cur_ = std::make_unique<lamina::spec::SuffixDrafter>(match_, 32, half_cap_);
+            prev_ = std::make_unique<lamina::spec::SuffixDrafter>(match_, 32, half_cap_);
+        }
+    }
+
+    void record(const int32_t* toks, size_t n) {
+        if (!cur_ || !toks || n < (size_t) match_) return;
+        if (n >= half_cap_) {
+            toks += n - (half_cap_ - 1);
+            n = half_cap_ - 1;
+        }
+        if (cur_->size() + n + 1 > half_cap_) {
+            std::swap(cur_, prev_);
+            cur_->reset();
+        }
+        if (cur_->size() > 0) {
+            const int32_t sep = -1;
+            cur_->append(&sep, 1);
+        }
+        cur_->append(toks, n);
+    }
+
+    int propose_for(const int32_t* q, size_t qn, int max_k, int32_t* out, int32_t stop_tok) const {
+        if (!cur_) return 0;
+        const int c = cur_->propose_for(q, qn, max_k, out, stop_tok);
+        if (c > 1) return c;
+        return prev_ ? prev_->propose_for(q, qn, max_k, out, stop_tok) : 0;
+    }
+
+    size_t memory_bytes() const {
+        return (cur_ ? cur_->memory_bytes() : 0) + (prev_ ? prev_->memory_bytes() : 0);
+    }
+    bool enabled() const { return cur_ != nullptr; }
+    size_t capacity() const { return half_cap_ * 2; }
+
+private:
+    int match_;
+    size_t half_cap_;
+    std::unique_ptr<lamina::spec::SuffixDrafter> cur_;
+    std::unique_ptr<lamina::spec::SuffixDrafter> prev_;
+};
+
+// Only index this request's prompt and emitted tokens. A suffix can fill
+// the verifier even when the separate MTP chain is limited to one draft.
+class DraftWindow {
+public:
+    DraftWindow(int match, size_t prompt_size, const lamina::spec::SuffixDrafter* corpus = nullptr,
+                const SessionSuffixCache* session = nullptr)
+        : corpus_(corpus), session_(session) {
+        if (match > 0) lookup_ = std::make_unique<lamina::spec::SuffixDrafter>(match, 32, prompt_size + 256);
+    }
+
+    std::vector<int32_t> propose(NemoEngine& E, const std::vector<int32_t>& hist, long long remaining, bool gate) {
+        const int32_t anchor = hist.back();
+        const int room = int(std::min<long long>({remaining, kMaxVerify - 1, E.max_ctx - E.pos - 1}));
+        if (lookup_ && room > 1) {
+            lookup_->sync(hist.data(), hist.size(), indexed_);
+            int32_t ids[kMaxVerify - 1];
+            int count = lookup_->propose(room, ids);
+            // A matched turn boundary must not commit tokens from the next turn.
+            const auto* eos = std::find(ids, ids + count, E.m->hp.eos_id);
+            if (eos != ids + count) count = int(eos - ids) + 1;
+            if (count > 1) {
+                // Skipping mtp_draft_one must still store the anchor's KV.
+                // verify_drafts refreshes subsequent rows on acceptance.
+                E.mtp_prefill_cache(&anchor, E.d_mtp_h(), int(E.pos) - 1, 1);
+                return {ids, ids + count};
+            }
+        }
+        if (session_ && room > 1) {
+            int32_t ids[kMaxVerify - 1];
+            const int count = session_->propose_for(hist.data(), hist.size(), room, ids, E.m->hp.eos_id);
+            if (count > 1) {
+                E.mtp_prefill_cache(&anchor, E.d_mtp_h(), int(E.pos) - 1, 1);
+                return {ids, ids + count};
+            }
+        }
+        if (corpus_ && room > 1) {
+            int32_t ids[kMaxVerify - 1];
+            const int count = corpus_->propose_for(hist.data(), hist.size(), room, ids, E.m->hp.eos_id);
+            if (count > 1) {
+                E.mtp_prefill_cache(&anchor, E.d_mtp_h(), int(E.pos) - 1, 1);
+                return {ids, ids + count};
+            }
+        }
+        const int nd = int(std::min<long long>(E.drafts, remaining));
+        std::vector<int32_t> prop;
+        prop.reserve(nd);
+        int32_t token = anchor;
+        const float* hidden = E.d_mtp_h();
+        for (int d = 0; d < nd; ++d) {
+            float margin = 0.0f;
+            const bool want_margin = gate && d == 0 && nd >= 2 && E.mtp_gate_ > 0.0f;
+            token = E.mtp_draft_one(token, hidden, int(E.pos) - 1 + d, E.d_mtp_h_tmp(),
+                                    want_margin ? &margin : nullptr);
+            hidden = E.d_mtp_h_tmp();
+            prop.push_back(token);
+            if (want_margin && margin < E.mtp_gate_) break;
+        }
+        return prop;
+    }
+
+private:
+    std::unique_ptr<lamina::spec::SuffixDrafter> lookup_;
+    const lamina::spec::SuffixDrafter* corpus_ = nullptr;
+    const SessionSuffixCache* session_ = nullptr;
+    size_t indexed_ = 0;
+};
+
+std::unique_ptr<lamina::spec::SuffixDrafter> load_spec_corpus(const std::string& path, int match, int n_vocab) {
+    if (path.empty()) return nullptr;
+    std::string text;
+    if (const std::string e = lamina::program::read_tokens_file(path, text); !e.empty()) {
+        std::fprintf(stderr, "lamina nemochonk: spec corpus ignored (%s)\n", e.c_str());
+        return nullptr;
+    }
+    std::vector<int32_t> ids;
+    ids.reserve(text.size() / 4);
+    size_t files = 1;
+    const char* p = text.c_str();
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        const long long v = std::strtoll(p, &end, 10);
+        if (end == p) {
+            std::fprintf(stderr, "lamina nemochonk: spec corpus parse error in %s\n", path.c_str());
+            return nullptr;
+        }
+        if (v < 0) {
+            if (!ids.empty() && ids.back() >= 0) {
+                ids.push_back(-1);
+                ++files;
+            }
+        } else if (v < n_vocab) {
+            ids.push_back(int32_t(v));
+        }
+        p = end;
+    }
+    if (ids.empty()) return nullptr;
+    const int min_match = match > 0 ? match : 8;
+    auto drafter = std::make_unique<lamina::spec::SuffixDrafter>(min_match, 32, ids.size() + 16);
+    drafter->append(ids.data(), ids.size());
+    std::fprintf(stderr, "lamina nemochonk: loaded spec corpus %s (%zu tokens, %zu docs, min_match=%d, %.1f MiB RAM)\n",
+                 path.c_str(), ids.size(), files, min_match, double(drafter->memory_bytes()) / (1024.0 * 1024.0));
+    return drafter;
+}
+
+void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, int lookup,
+                    const lamina::spec::SuffixDrafter* corpus) {
     NemoCache cache(E, options);
+    size_t session_cap = (lookup > 0 && E.use_mtp) ? 524288 : 0;   // auto cross-request rolling suffix cache
+    if (const char* env = std::getenv("LAMINA_SPEC_SESSION"); env && env[0]) {
+        const long long v = std::atoll(env);
+        session_cap = v > 0 ? size_t(v) : 0;
+    }
+    SessionSuffixCache session(lookup, session_cap);
+    if (session.enabled())
+        std::fprintf(stderr, "lamina nemochonk: auto session suffix cache enabled (%zu tokens, min_match=%d, %.1f MiB RAM)\n",
+                     session.capacity(), lookup > 0 ? lookup : 8, double(session.memory_bytes()) / (1024.0 * 1024.0));
     lamina::program::ServeInput input(!lamina::program::serve_io().in_process);
     serve_print("READY %d stop eos=%d\n", E.max_ctx, E.m->hp.eos_id);
     std::string line;
@@ -311,6 +552,9 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         sp.counter = draw_counter;
 
         std::vector<int32_t> hist = ids;
+        const bool greedy_ok = E.use_mtp && (sp.greedy || sp.temperature <= 0.f);
+        DraftWindow window(greedy_ok ? lookup : 0, ids.size(), greedy_ok ? corpus : nullptr,
+                           (greedy_ok && session.enabled()) ? &session : nullptr);
         const auto t_dec0 = Clock::now();
         long long produced = 0, kept_total = 0, offered_total = 0;
         const char* finish = proto::kFinishLength;
@@ -342,20 +586,7 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         while (produced < rq.max_new) {
             if (!emit(nx)) break;
             if (E.use_mtp && E.drafts > 0 && E.pos + 1 + E.drafts < E.max_ctx) {
-                const int nd = int(std::min<long long>(E.drafts, rq.max_new - produced));
-                std::vector<int32_t> prop;
-                prop.reserve(nd);
-                int32_t cur_tok = nx;
-                const float* cur_h = E.d_mtp_h();
-                for (int d = 0; d < nd; ++d) {
-                    float margin = 0.0f;
-                    const bool want_margin = (d == 0 && nd >= 2 && E.mtp_gate_ > 0.0f);
-                    cur_tok = E.mtp_draft_one(cur_tok, cur_h, int(E.pos) - 1 + d, E.d_mtp_h_tmp(),
-                                              want_margin ? &margin : nullptr);
-                    cur_h = E.d_mtp_h_tmp();
-                    prop.push_back(cur_tok);
-                    if (want_margin && margin < E.mtp_gate_) break;
-                }
+                const auto prop = window.propose(E, hist, rq.max_new - produced, true);
                 offered_total += int(prop.size());
                 std::vector<int32_t> out_toks;
                 const int acc = E.verify_drafts(nx, prop, sp, hist, out_toks);
@@ -381,6 +612,11 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         }
         draw_counter = sp.counter;
         const double decode_ms = ms_since(t_dec0);
+        if (session.enabled()) {
+            if (ids.size() > reuse) session.record(ids.data() + reuse, ids.size() - reuse);
+            if (produced > 0 && hist.size() > ids.size())
+                session.record(hist.data() + ids.size(), size_t(hist.size() - ids.size()));
+        }
         cache.report();
         lamina::program::print_done({produced, ids.size(), prompt_ms, decode_ms, finish, kept_total, offered_total,
                                      reuse, (E.hits_gpu0 + E.hits_gpu1) - hits0, E.lookups - lookups0,
@@ -415,8 +651,15 @@ int run(int argc, char** argv) {
     E.use_graphs = o.use_graphs;
     E.init(std::move(model), int(o.max_ctx), o.fp8_kv, o.use_mtp, o.drafts, o.threads);
 
+    std::string corpus_path = o.spec_corpus;
+    if (corpus_path.empty()) {
+        if (const char* env = std::getenv("LAMINA_SPEC_CORPUS"); env && env[0]) corpus_path = env;
+    }
+    auto corpus = load_spec_corpus(corpus_path, o.lookup, E.m->hp.n_vocab);
+
     if (o.serve) {
-        run_serve_loop(E, o.cache);
+        E.preallocate();
+        run_serve_loop(E, o.cache, o.lookup, corpus.get());
         return 0;
     }
 
@@ -439,6 +682,7 @@ int run(int argc, char** argv) {
     greedy.temperature = 0.f;
 
     std::vector<int32_t> hist = prompt;
+    DraftWindow window(E.use_mtp ? o.lookup : 0, prompt.size(), E.use_mtp ? corpus.get() : nullptr);
     const auto d0 = Clock::now();
     int32_t nx = E.sample(greedy, 0, hist);
     int produced = 0, kept_total = 0, offered_total = 0;
@@ -450,29 +694,22 @@ int run(int argc, char** argv) {
         ++produced;
         if (produced >= n_gen) break;
         if (E.use_mtp && E.drafts > 0 && E.pos + 1 + E.drafts < E.max_ctx) {
-            const int nd = std::min(E.drafts, n_gen - produced);
-            std::vector<int32_t> prop;
-            int32_t cur_tok = nx;
-            const float* cur_h = E.d_mtp_h();
-            for (int d = 0; d < nd; ++d) {
-                cur_tok = E.mtp_draft_one(cur_tok, cur_h, int(E.pos) - 1 + d, E.d_mtp_h_tmp());
-                cur_h = E.d_mtp_h_tmp();
-                prop.push_back(cur_tok);
-            }
-            offered_total += nd;
+            const auto prop = window.propose(E, hist, n_gen - produced, false);
+            offered_total += int(prop.size());
             std::vector<int32_t> out_toks;
             const int acc = E.verify_drafts(nx, prop, greedy, hist, out_toks);
             kept_total += acc;
+            nx = out_toks.back();
             for (size_t k = 0; k + 1 < out_toks.size() && produced < n_gen; ++k) {
                 if (out_toks[k] == E.m->hp.eos_id) {
-                    produced = n_gen;
+                    // Stop without counting the unused generation budget as emitted tokens.
+                    nx = E.m->hp.eos_id;
                     break;
                 }
                 generated.push_back(out_toks[k]);
                 hist.push_back(out_toks[k]);
                 ++produced;
             }
-            nx = out_toks.back();
         } else {
             E.forward(&nx, 1, 1, false);
             nx = E.sample(greedy, 0, hist);

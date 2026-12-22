@@ -55,6 +55,7 @@ struct NemoModel {
     uint8_t* gpu1_experts = nullptr;
     lamina::core::HostAlloc pinned_experts; // direct DMA source when host memory permits
     std::vector<uint8_t> cpu_experts;       // host RAM for cold experts
+    lamina::core::HostAlloc pinned_mtp;
     std::vector<uint8_t> mtp_experts_host;  // host RAM for blk.40 MTP experts (keeps GPU 0 VRAM free for hot main experts)
     int n_gpu0_experts = 0;
     int n_gpu1_experts = 0;
@@ -135,6 +136,7 @@ public:
     bool fp8_kv = false;
     bool use_mtp = false;
     bool use_graphs = true;
+    bool peer_fp4_ = false;
     int drafts = 3;
     int64_t pos = 0;
     int64_t lookups = 0;
@@ -143,6 +145,8 @@ public:
     int64_t hits_cpu = 0;
 
     void init(std::unique_ptr<NemoModel> model, int ctx, bool fp8, bool mtp, int n_drafts, int cpu_threads);
+    // Opt-in startup preallocation (LAMINA_NEMO_PREALLOC=1) for dual-GPU layered MXFP4 serve mode.
+    void preallocate();
     ~NemoEngine();
 
     void reset();
@@ -150,6 +154,18 @@ public:
     // Process n tokens starting at current `pos`, advance `pos += n`.
     // Computes logits for the last `n_logits` rows (1..n) in d_logits_.
     void forward(const int32_t* tokens, int n, int n_logits = 1, bool save_snapshots = false);
+
+    // Layer-by-layer (super-chunk) prefill for prompts with many tokens:
+    // processes up to `super_chunk` tokens per MoE pass so cold expert weights
+    // are read from DRAM once per super-chunk instead of once per 1024 tokens.
+    // Returns false if disabled or unsupported (caller falls back to chunked forward()).
+    struct LayerCkpt {
+        int rel_end = 0;        // offset in (0..n] within tokens[0..n)
+        bool is_end = false;    // copy d_logits_ when true
+        void* host = nullptr;   // sizeof(Recurrent) + (kWidth + kVocab) * sizeof(float)
+    };
+    bool forward_prompt_layered(const int32_t* tokens, int n, bool want_logits, bool fill_mtp_cache,
+                                int super_chunk = 0, const LayerCkpt* ckpts = nullptr, int n_ckpts = 0);
 
     // Sample token from d_logits_ row `row` (0..n_logits-1).
     int32_t sample(const lamina::kernels::SamplerParams& sp, int row, const std::vector<int32_t>& hist);
@@ -264,13 +280,13 @@ private:
         static constexpr int max_experts = 96;
         static constexpr int max_rows = 4096;
         static constexpr int max_tiles = max_rows / 32 + max_experts;
-        lamina::core::Stream stream;
+        lamina::core::Stream stream, compute;
         lamina::core::Event done;
         lamina::core::DeviceBuffer device;
         lamina::core::HostAlloc host;
         int cap_experts = 0;
         bool attempted = false;
-        bool init(size_t blob_bytes, bool direct);
+        bool init(size_t blob_bytes, bool direct, int cap);
     } cold_;
     // Peer-GPU (RTX 5060 Ti) cold-expert staging area: absorbs cold IQ3_XXS experts
     // in parallel with GPU 1 compute (and overflows >64 cold experts to GPU 1's cold_).
@@ -280,6 +296,7 @@ private:
         static constexpr int max_tiles = max_rows / 32 + max_experts;
         int dev = -1;
         int cap_experts = 0;
+        size_t blob_capacity_bytes = 0;
         cudaStream_t stream = nullptr;
         lamina::core::Event dma_done;
         lamina::core::Event compute_done;
@@ -299,17 +316,21 @@ private:
     struct MtpPeerCache {
         int dev = -1;
         int cap = 0;
+        int owned_cap = 0;
         size_t expert_bytes = 0;
         uint8_t* dev_buf = nullptr;
-        uint8_t* host_stage = nullptr;
+        uint8_t* extra_buf = nullptr;   // non-owning borrow from peer_cold_.dev_blobs
         int slot_of[kExperts];
         std::vector<int> exp_of;
         std::vector<uint64_t> last_used;
         uint64_t tick = 0;
-        lamina::core::Event fill_done;
-        bool fill_pending = false;
         bool attempted = false;
-        bool init(int peer_dev, size_t exp_bytes);
+        bool reuse_logged = false;
+        uint8_t* slot_ptr(int slot) const {
+            return slot < owned_cap ? dev_buf + size_t(slot) * expert_bytes
+                                    : extra_buf + size_t(slot - owned_cap) * expert_bytes;
+        }
+        bool init(int peer_dev, size_t exp_bytes, bool peer_cold_attempted = false);
         void release();
         ~MtpPeerCache() { release(); }
     } mtp_cache_;
@@ -323,11 +344,52 @@ private:
         int bucket = -1;
     };
     BlockGraph graphs_[kMaxVerify][kNBlocks];
+    void return_mtp_cache_borrow();
+    void sync_mtp_cache_borrow(const ExpertLayer& el);
     void run_moe_layer(int moe_idx, int n);
     void run_mixer(const Block& b, int bucket, int n, bool save_snapshots,
                    bool skip_mixer_read = false, const Block* next_blk = nullptr, bool fuse_readout = false);
     void run_mtp_moe(const Block& b);
     void run_block(int bi, int bucket, int n, bool save_snapshots);
+
+    struct LayerPrefillBufs {
+        int cap_tok = 0;
+        bool capped = false;
+        float* h_streams = nullptr;     // [cap_tok * 3 * kWidth] pinned FP32
+        float* h_latent = nullptr;      // [cap_tok * kExpertLatent] pinned FP32
+        int32_t* h_ids = nullptr;       // [cap_tok * kTopK] pinned
+        float* h_routing = nullptr;     // [cap_tok * kTopK] pinned
+        float* h_mix_peer = nullptr;    // [cap_tok * kExpertLatent] pinned
+        float* h_mix_cpu = nullptr;     // [cap_tok * kExpertLatent] host
+        uint8_t* d0_lat_tc = nullptr;   // [cap_tok * (768/32) * 36]
+        float* d0_routing = nullptr;    // [cap_tok * kTopK]
+        float* d0_mix = nullptr;        // [cap_tok * kExpertLatent]
+        float* d0_str_in = nullptr;     // [kPromptChunk * 3 * kWidth] full-duplex H2D staging
+        float* d0_str_out = nullptr;    // [kPromptChunk * 3 * kWidth] full-duplex D2H staging
+        lamina::core::Stream h2d_st, d2h_st;
+        lamina::core::Event e_in_ready, e_in_free, e_out_ready, e_out_free;
+        lamina::core::Event e_lat_ready, e_lat_free;
+        int32_t* h0_slots[2] = {};      // [4096] each pinned
+        int32_t* d0_slots[2] = {};      // [4096] each
+        TcMoeMeta* h0_meta[2] = {};
+        TcMoeMeta* d0_meta[2] = {};
+        lamina::core::Event e0_meta[2], e0_dma[2], e0_done[2];
+        int peer_dev = -1;
+        uint8_t* d1_lat_tc = nullptr;   // [cap_tok * (768/32) * 36]
+        uint8_t* d1_lat_fp4 = nullptr;  // [cap_tok * (768/32) * 34] FP4x2 SOA on sm_120a peer
+        float* d1_routing = nullptr;    // [cap_tok * kTopK]
+        float* d1_mix = nullptr;        // [cap_tok * kExpertLatent]
+        uint16_t* d1_mix_f16 = nullptr; // [cap_tok * kExpertLatent] FP16 D2H staging for d1_mix
+        int32_t* h1_slots[2] = {};      // [6144] each pinned
+        int32_t* d1_slots[2] = {};      // [6144] each
+        TcMoeMeta* h1_meta[2] = {};
+        TcMoeMeta* d1_meta[2] = {};
+        cudaEvent_t e1_meta[2] = {};
+        cudaEvent_t e1_dma[2] = {};
+        cudaEvent_t e1_done[2] = {};
+        bool ensure(int gpu0, int gpu1, int want_tok, size_t gpu0_reserve, size_t gpu1_reserve);
+        void release(int gpu0);
+    } layer_bufs_;
 };
 
 }   // namespace lamina::nemochonk

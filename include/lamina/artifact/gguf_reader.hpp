@@ -612,6 +612,22 @@ public:
     static constexpr const char* kEndTexts[] = {"<|endoftext|>", "<|im_end|>"};
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
+    // Best effort after a streaming load. Drop our clean mapping before asking
+    // Linux to reclaim the underlying file pages. The mapping stays readable.
+    void discard_pages(const TensorInfo& t) const {
+#if defined(__linux__)
+        const long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0 || !in_bounds(t)) return;
+        const uint64_t begin = data_start_ + t.offset;
+        const uint64_t end = begin + tensor_payload_bytes(t);
+        const uint64_t first = begin - begin % page;
+        (void) madvise(const_cast<uint8_t*>(base_ + first), end - first, MADV_DONTNEED);
+        (void) posix_fadvise(fd_, begin, end - begin, POSIX_FADV_DONTNEED);
+#else
+        (void) t;
+#endif
+    }
+
 private:
     /// What failed on the file, its path and the system's words for `code`
     [[noreturn]] void fail(const char* what, std::error_code code) const {

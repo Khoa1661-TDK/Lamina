@@ -173,11 +173,23 @@ struct NemoDedupBatch {
 };
 void nemo_grouped_iq3_xxs_dedup(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoDedupBatch& batch,
                                 const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa = false);
+void nemo_grouped_mxfp4_dedup(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoDedupBatch& batch,
+                              const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa = true);
+// Peer-GPU (sm_120a) native FP4 Tensor Core variants (LAMINA_NEMO_PEER_FP4=1).
+// Safe on any device/build: nemo_mxfp4_fp4_available() probes the current CUDA device and the entry points
+// fall back to the existing SOA DP4A kernels when unavailable.
+bool nemo_mxfp4_fp4_available() noexcept;
+void nemo_grouped_mxfp4_fp4(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoExpertBatch& batch,
+                            const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa = true);
+void nemo_grouped_mxfp4_dedup_fp4(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoDedupBatch& batch,
+                                  const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa = true);
 
 // Each run of cols consecutive slots shares weights. Up maps 768 -> 4096
 // from batch.tok, down maps 4096 -> 768 to batch.dst. cols = 1, 2, 4 or 8.
 void nemo_prompt_iq3_xxs(const NemoExpertBatch& batch, int cols, bool up, const void* xq, float* y, void* stream,
                          bool soa = false);
+void nemo_prompt_mxfp4(const NemoExpertBatch& batch, int cols, bool up, const void* xq, float* y, void* stream,
+                       bool soa = true);
 // Prompt-only tiles for IQ3_XXS experts staged from the CPU. A tile
 // addresses up to eight consecutive Q8_K rows and one resident matrix.
 struct NemoColdTile {

@@ -7,6 +7,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
 #include "nemo_engine.hpp"
+#include "ggml-cpu.h"
 #include <stdexcept>
 
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -26,6 +28,104 @@ void check(cudaError_t result) {
     if (result == cudaSuccess) return;
     std::fprintf(stderr, "%s\n", cudaGetErrorString(result));
     std::exit(1);
+}
+
+// All verify window sizes must preserve the single-column SOA accumulation order.
+void compare_q80_verify(int k, int cols, bool relu, cudaStream_t stream) {
+    constexpr int n = 512;
+    const size_t bytes = size_t(k / 32) * n * lamina::kQ8_0Bytes;
+    std::mt19937 rng(47);
+    std::vector<uint8_t> w(bytes);
+    for (auto& v : w) v = uint8_t(rng());
+    for (size_t i = 0; i < bytes; i += lamina::kQ8_0Bytes) w[i + 1] = 0x14;
+    std::vector<float> x(cols * k), ref(cols * n), got(cols * n);
+    for (float& v : x) v = float(int(rng() % 2000) - 1000) / 300.f;
+    lamina::core::DeviceBuffer raw, soa, dx, q, pair, y;
+    const size_t qbytes = size_t(k / 32) * cols * 36;
+    if (!raw.alloc(bytes) || !soa.alloc(bytes) || !dx.alloc(x.size() * 4) ||
+        !q.alloc(qbytes) || !pair.alloc(qbytes) || !y.alloc(got.size() * 4)) std::exit(1);
+    check(cudaMemcpyAsync(raw.get(), w.data(), bytes, cudaMemcpyHostToDevice, stream));
+    check(cudaMemcpyAsync(dx.get(), x.data(), x.size() * 4, cudaMemcpyHostToDevice, stream));
+    nemo_repack_iq_soa(GgmlType::Q8_0, raw.get(), soa.get(), k, n, stream);
+    if (relu) nemo_clamped_relu2_q8_1(dx.as<float>(), cols * k, q.get(), stream);
+    else native_quantize_q8_1(dx.as<float>(), q.get(), k, cols, stream);
+    for (int c = 0; c < cols; ++c)
+        nemo_iq_mmvq_soa(GgmlType::Q8_0, soa.get(), q.as<uint8_t>() + c * (qbytes / cols),
+                         y.as<float>() + c * n, k, n, 1, stream);
+    check(cudaMemcpyAsync(ref.data(), y.get(), ref.size() * 4, cudaMemcpyDeviceToHost, stream));
+    check(cudaMemsetAsync(y.get(), 0xff, got.size() * sizeof(float), stream));
+    if (cols == 2) {
+        nemo_pack_pair(dx.as<float>(), pair.get(), k, nullptr, relu, stream);
+        nemo_pair_dense(GgmlType::Q8_0, soa.get(), pair.get(), y.as<float>(), k, n, stream, true);
+    } else {
+        nemo_iq_mmvq_soa(GgmlType::Q8_0, soa.get(), q.get(), y.as<float>(), k, n, cols, stream);
+    }
+    check(cudaMemcpyAsync(got.data(), y.get(), got.size() * 4, cudaMemcpyDeviceToHost, stream));
+    check(cudaStreamSynchronize(stream));
+    if (std::memcmp(ref.data(), got.data(), ref.size() * 4)) {
+        std::fprintf(stderr, "Q8_0 cols=%d mismatch at K=%d, relu=%d\n", cols, k, int(relu));
+        std::exit(1);
+    }
+    std::printf("Q8_0 cols=%d K=%d relu=%d matches SOA MMVQ bitwise\n", cols, k, int(relu));
+}
+
+// Grouped non-SOA Q8_0 beta+decay TC wrapper must bitwise match two nemo_tc_dense calls.
+void compare_q80_grouped_beta_decay(cudaStream_t stream) {
+    constexpr int k = 3072, m0 = 72, m1 = 24, max_n = 1024;
+    const size_t w0_bytes = size_t(k / 32) * m0 * lamina::kQ8_0Bytes;
+    const size_t w1_bytes = size_t(k / 32) * m1 * lamina::kQ8_0Bytes;
+    const size_t act_bytes = size_t(k / 32) * max_n * 36;
+    std::mt19937 rng(701);
+    auto make_q80 = [&](size_t bytes) {
+        std::vector<uint8_t> w(bytes);
+        for (auto& b : w) b = uint8_t(rng());
+        for (size_t i = 0; i < bytes; i += lamina::kQ8_0Bytes)
+            w[i + 1] = uint8_t((rng() & 1 ? 0x80 : 0x00) | (0x10 + rng() % 0x18));
+        return w;
+    };
+    const auto w0 = make_q80(w0_bytes);
+    const auto w1 = make_q80(w1_bytes);
+    std::vector<float> x(size_t(max_n) * k);
+    for (float& v : x) v = float(int(rng() % 2000) - 1000) / 300.f;
+    lamina::core::DeviceBuffer dw0, dw1, dx, packed, ref0, ref1, got0, got1;
+    if (!dw0.alloc(w0_bytes) || !dw1.alloc(w1_bytes) || !dx.alloc(x.size() * 4) ||
+        !packed.alloc(act_bytes) || !ref0.alloc(size_t(max_n) * m0 * 4) ||
+        !ref1.alloc(size_t(max_n) * m1 * 4) || !got0.alloc(size_t(max_n) * m0 * 4) ||
+        !got1.alloc(size_t(max_n) * m1 * 4)) std::exit(1);
+    check(cudaMemcpyAsync(dw0.get(), w0.data(), w0_bytes, cudaMemcpyHostToDevice, stream));
+    check(cudaMemcpyAsync(dw1.get(), w1.data(), w1_bytes, cudaMemcpyHostToDevice, stream));
+    check(cudaMemcpyAsync(dx.get(), x.data(), x.size() * 4, cudaMemcpyHostToDevice, stream));
+    for (int n : {128, 160, 512, 1024}) {
+        const size_t n0 = size_t(n) * m0, n1 = size_t(n) * m1;
+        nemo_tc_pack_act(dx.as<float>(), packed.get(), k, n, false, stream);
+        nemo_tc_dense(GgmlType::Q8_0, dw0.get(), packed.get(), ref0.as<float>(), k, m0, n, stream, false);
+        nemo_tc_dense(GgmlType::Q8_0, dw1.get(), packed.get(), ref1.as<float>(), k, m1, n, stream, false);
+        check(cudaMemsetAsync(got0.get(), 0xff, n0 * 4, stream));
+        check(cudaMemsetAsync(got1.get(), 0xff, n1 * 4, stream));
+        lamina::nemochonk::q80_grouped_beta_decay_tc(dw0.get(), dw1.get(), packed.get(),
+                                                     got0.as<float>(), got1.as<float>(),
+                                                     k, m0, m1, n, stream);
+        std::vector<float> r0(n0), r1(n1), g0(n0), g1(n1);
+        check(cudaMemcpyAsync(r0.data(), ref0.get(), n0 * 4, cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(r1.data(), ref1.get(), n1 * 4, cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(g0.data(), got0.get(), n0 * 4, cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(g1.data(), got1.get(), n1 * 4, cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        for (size_t i = 0; i < n0; ++i) {
+            if (!std::isfinite(g0[i]) || std::memcmp(&g0[i], &r0[i], sizeof(float))) {
+                std::fprintf(stderr, "q80_grouped_beta_decay_tc beta mismatch n=%d i=%zu expected %a got %a\n",
+                             n, i, r0[i], g0[i]);
+                std::exit(1);
+            }
+        }
+        for (size_t i = 0; i < n1; ++i) {
+            if (!std::isfinite(g1[i]) || std::memcmp(&g1[i], &r1[i], sizeof(float))) {
+                std::fprintf(stderr, "q80_grouped_beta_decay_tc decay mismatch n=%d i=%zu expected %a got %a\n",
+                             n, i, r1[i], g1[i]);
+                std::exit(1);
+            }
+        }
+    }
 }
 
 void compare(int type, int k, int n, int cols, bool expert, cudaStream_t stream, int tile_rows = 0) {
@@ -219,18 +319,33 @@ void compare_attention(cudaStream_t stream, bool fp8) {
             };
             for (int r = 0; r < batch; r += 4) run(r, 4);
             check(cudaMemcpyAsync(ref.data(), out.get(), bytes, cudaMemcpyDeviceToHost, stream));
-            for (int n : {batch, 1, 2, 3}) {
+            for (int n : {batch, 16, 1, 2, 3}) {
                 const int first = batch - n;
                 check(cudaMemsetAsync(out.get(), 0xff, bytes, stream));
                 run(first, n);
                 check(cudaMemcpyAsync(got.data(), out.get(), bytes, cudaMemcpyDeviceToHost, stream));
                 check(cudaStreamSynchronize(stream));
+                // A full FP8 prompt tile uses FP16 tensor cores and online softmax.
+                // Keep the tiled indexer bit-exact at 16 rows and whenever the
+                // score workspace forces smaller tiles, including long contexts.
+                const bool flash = fp8 && n == 32 &&
+                                   sizeof(Work::partial) / sizeof(uint32_t) >= size_t(n) * (bucket + 2048);
+                double error2 = 0, norm2 = 0;
                 for (size_t i = first * 4096; i < got.size(); ++i) {
-                    if (!std::isfinite(got[i]) || std::memcmp(&got[i], &ref[i], sizeof(float))) {
+                    const double delta = double(got[i]) - ref[i];
+                    error2 += delta * delta;
+                    norm2 += double(ref[i]) * ref[i];
+                    if (!std::isfinite(delta) ||
+                        (flash ? std::abs(delta) > 2e-4 : std::memcmp(&got[i], &ref[i], sizeof(float)) != 0)) {
                         std::fprintf(stderr, "Attention fp8=%d ctx=%d ties=%d rows=%d i=%zu expected %a got %a\n",
                                      fp8, ctx, ties, n, i, ref[i], got[i]);
                         std::exit(1);
                     }
+                }
+                if (flash && error2 > 5e-5 * 5e-5 * norm2) {
+                    std::fprintf(stderr, "FP8 prompt attention ctx=%d ties=%d relative L2=%g\n",
+                                 ctx, ties, std::sqrt(error2 / norm2));
+                    std::exit(1);
                 }
             }
         }
@@ -276,8 +391,30 @@ void compare_decode(cudaStream_t stream) {
     }
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool had = false;
+    std::string prev;
+    explicit ScopedEnv(const char* key) : name(key) {
+        if (const char* v = std::getenv(key)) {
+            had = true;
+            prev = v;
+        }
+    }
+    void set(const char* val) const {
+#ifdef _WIN32
+        _putenv_s(name, val ? val : "");
+#else
+        if (val) setenv(name, val, 1);
+        else unsetenv(name);
+#endif
+    }
+    ~ScopedEnv() { set(had ? prev.c_str() : nullptr); }
+};
+
 // A partial final stripe must see raw history from the preceding stripe.
-// Compare the result and all recurrent state with short sequential calls.
+// Compare the result and all recurrent state with short sequential calls,
+// and verify LAMINA_NEMO_MIXER_FAST=1 matches 0 bitwise across prompt sizes.
 void compare_history(cudaStream_t stream) {
     using namespace lamina::nemochonk;
     constexpr int count = 33;
@@ -294,26 +431,28 @@ void compare_history(cudaStream_t stream) {
     DeltaWeights params{};
     params.conv_q = params.conv_k = params.conv_v = weights.as<float>();
     params.ssm_a = params.dt_bias = params.o_norm = weights.as<float>();
+    auto fill_buf = [&](float* dst, int n, int width, int off, int seed) {
+        std::mt19937 gen(seed);
+        gen.discard(size_t(off) * width);
+        std::vector<float> x(size_t(n) * width);
+        for (float& v : x) v = float(int(gen() % 2000) - 1000) / 2000.f;
+        check(cudaMemcpyAsync(dst, x.data(), x.size() * 4, cudaMemcpyHostToDevice, stream));
+        check(cudaStreamSynchronize(stream));
+    };
+    auto fill_inputs = [&](int n, int off, int base_seed) {
+        fill_buf(w->delta.q, n, 3072, off, base_seed + 1);
+        fill_buf(w->delta.k, n, 9216, off, base_seed + 2);
+        fill_buf(w->delta.v, n, 4608, off, base_seed + 3);
+        fill_buf(w->delta.gate, n, 1536, off, base_seed + 4);
+        fill_buf(w->delta.beta, n, 72, off, base_seed + 5);
+        fill_buf(w->delta.decay, n, 24, off, base_seed + 6);
+    };
     auto run = [&](int chunk) {
-        std::mt19937 gen(144);
         std::vector<float> y(count * 1536 + sizeof(DeltaState) / 4);
         check(cudaMemsetAsync(d, 0, sizeof(DeltaState), stream));
         for (int off = 0; off < count; off += chunk) {
             const int n = std::min(chunk, count - off);
-            auto fill = [&](float* dst, int width, int seed) {
-                gen.seed(seed);
-                gen.discard(size_t(off) * width);
-                std::vector<float> x(n * width);
-                for (float& v : x) v = float(int(gen() % 2000) - 1000) / 2000.f;
-                check(cudaMemcpyAsync(dst, x.data(), x.size() * 4, cudaMemcpyHostToDevice, stream));
-                check(cudaStreamSynchronize(stream));
-            };
-            fill(w->delta.q, 3072, 1);
-            fill(w->delta.k, 9216, 2);
-            fill(w->delta.v, 4608, 3);
-            fill(w->delta.gate, 1536, 4);
-            fill(w->delta.beta, 72, 5);
-            fill(w->delta.decay, 24, 6);
+            fill_inputs(n, off, 0);
             delta_product(params, w, d, n, -10.f, 1.e-6f, stream, {});
             check(cudaMemcpyAsync(y.data() + off * 1536, w->delta.y, n * 1536 * 4,
                                   cudaMemcpyDeviceToHost, stream));
@@ -330,9 +469,73 @@ void compare_history(cudaStream_t stream) {
             std::exit(1);
         }
     }
+    ScopedEnv mixer_env("LAMINA_NEMO_MIXER_FAST");
+    std::vector<float> init_state(sizeof(DeltaState) / sizeof(float));
+    for (int n : {64, 65, 129, 191, 512, 1023, 1024}) {
+        auto run_arm = [&](const char* flag) {
+            mixer_env.set(flag);
+            std::mt19937 sgen(1000 + n);
+            for (float& v : init_state) v = float(int(sgen() % 2000) - 1000) / 4000.f;
+            check(cudaMemcpyAsync(d, init_state.data(), sizeof(DeltaState), cudaMemcpyHostToDevice, stream));
+            fill_inputs(n, 0, 100 + n);
+            check(cudaMemsetAsync(w->delta.y, 0xff, size_t(n) * 1536 * 4, stream));
+            delta_product(params, w, d, n, -10.f, 1.e-6f, stream, {});
+            std::vector<float> out(size_t(n) * 1536 + sizeof(DeltaState) / 4);
+            check(cudaMemcpyAsync(out.data(), w->delta.y, size_t(n) * 1536 * 4,
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(out.data() + size_t(n) * 1536, d, sizeof(DeltaState),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            return out;
+        };
+        const auto ref = run_arm("0");
+        const auto got = run_arm("1");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(got[i]) || std::memcmp(&got[i], &ref[i], sizeof(float))) {
+                std::fprintf(stderr, "delta_product mixer_fast mismatch n=%d i=%zu expected %a got %a\n",
+                             n, i, ref[i], got[i]);
+                std::exit(1);
+            }
+        }
+    }
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+void compare_mxfp4_cpu(int k) {
+    if (!cpu::cpu_avx2_ok() || cpu::cpu_avx512_ok()) return;
+    ggml_cpu_init();
+    constexpr int rows = 97;
+    const size_t stride = ggml_row_size(GGML_TYPE_MXFP4, k);
+    const size_t act = ggml_row_size(GGML_TYPE_Q8_0, k);
+    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4)->vec_dot;
+    const auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    std::mt19937 rng(42);
+    std::vector<uint8_t> w(rows * stride), q(4 * act);
+    for (auto& byte : w) byte = uint8_t(rng());
+    for (size_t i = 0; i < w.size(); i += 17) w[i] = uint8_t(110 + rng() % 20);
+    std::vector<float> x(k);
+    const void* inputs[4];
+    float ref[4][rows]{}, got[4][rows]{};
+    float* outputs[4];
+    for (int t = 0; t < 4; ++t) {
+        for (float& v : x) v = float(int(rng() % 2000) - 1000) / 300.f;
+        quantize(x.data(), q.data() + t * act, k);
+        inputs[t] = q.data() + t * act;
+        outputs[t] = got[t];
+        for (int r = 1; r < rows; ++r)
+            dot(k, &ref[t][r], 0, w.data() + r * stride, 0, inputs[t], 0, 1);
+    }
+    for (int nt = 1; nt <= 4; ++nt) {
+        std::memset(got, 0, sizeof(got));
+        cpu::mxfp4_rows_avx2(w.data(), stride, k, inputs, nt, outputs, 1, rows);
+        if (std::memcmp(got, ref, nt * sizeof(ref[0]))) {
+            std::fprintf(stderr, "MXFP4 AVX2 mismatch for K=%d, tokens=%d\n", k, nt);
+            std::exit(1);
+        }
+    }
+    std::printf("MXFP4 AVX2 K=%d, 1-4 tokens match ggml bitwise\n", k);
+}
+
 // Check both projections and all tail lengths against the actual AVX2
 // kernel. This is stricter than comparing greedy outputs after a move.
 void compare_cold(int k, int n, cudaStream_t stream) {
@@ -383,6 +586,11 @@ int main() {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (int type : {GgmlType::IQ3_XXS, GgmlType::IQ2_S, GgmlType::IQ3_S})
         compare(type, 3072, 513, 8, false, stream);
+    for (int cols : {2, 3, 4}) {
+        for (int k : {768, 1536, 3072, 4608, 9216, 12288}) compare_q80_verify(k, cols, false, stream);
+        for (int k : {4096, 12288}) compare_q80_verify(k, cols, true, stream);
+    }
+    compare_q80_grouped_beta_decay(stream);
     for (int k : {768, 3072}) compare(GgmlType::Q8_0, k, 513, 8, false, stream);
     for (int rows : {8, 72, kNemoPromptRows}) {
         compare(GgmlType::IQ3_XXS, 768, 4096, 8, true, stream, rows);
@@ -393,6 +601,8 @@ int main() {
         compare(GgmlType::IQ3_XXS, 4096, 768, cols, true, stream);
     }
 #if defined(__x86_64__) || defined(_M_X64)
+    compare_mxfp4_cpu(768);
+    compare_mxfp4_cpu(4096);
     compare_cold(768, 4096, stream);
     compare_cold(4096, 768, stream);
 #endif
@@ -405,5 +615,5 @@ int main() {
     compare_attention(stream, true);
     compare_attention(stream, false);
     check(cudaStreamDestroy(stream));
-    std::puts("NemoChonk integer MMA, packed dense, resident and staged expert projections, sparse attention passed");
+    std::puts("NemoChonk integer MMA, packed dense, q80_grouped_beta_decay_tc, delta_product mixer_fast, resident and staged expert projections, sparse attention passed");
 }
